@@ -69,7 +69,7 @@ func TestTemplateFingerprints(t *testing.T) {
 		if header == "" {
 			t.Fatalf("%s 模板缺少指纹头", name)
 		}
-		if !strings.Contains(header, " "+managedTemplateVersion+" ") {
+		if !strings.Contains(header, " "+ManagedTemplateVersion+" ") {
 			t.Fatalf("%s 模板版本标记异常: %q", name, header)
 		}
 		if !strings.HasSuffix(header, "sha256:"+bodyHash(templateBody(raw))) {
@@ -86,13 +86,12 @@ func TestTemplateFingerprints(t *testing.T) {
 	if !strings.HasSuffix(first, "sha256:"+bodyHash(rest)) {
 		t.Fatalf("渲染后的指纹与正文不符: %q", first)
 	}
-	canonical := canonicalUnitBody(KindSystemd, rest, "/opt/argoz/bin/argoz", "/srv/argoz")
-	if !isCurrentUnitBody(KindSystemd, canonical) {
-		t.Fatal("自定义路径渲染后应能匹配当前官方模板")
+	if !isCurrentUnitHeader(u) {
+		t.Fatal("systemd 自定义路径渲染后应被识别为当前模板")
 	}
 	o := renderOpenRC("/opt/argoz/bin/argoz", "/srv/argoz")
-	if !isCurrentUnitBody(KindOpenRC, canonicalUnitBody(KindOpenRC, templateBody(o), "/opt/argoz/bin/argoz", "/srv/argoz")) {
-		t.Fatal("OpenRC 自定义路径渲染后应能匹配当前官方模板")
+	if !isCurrentUnitHeader(o) {
+		t.Fatal("OpenRC 自定义路径渲染后应被识别为当前模板")
 	}
 }
 
@@ -129,7 +128,7 @@ func TestMigrateRewritesOfficialUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(got), "#!/sbin/openrc-run\n"+managedPrefix+managedTemplateVersion) {
+	if !strings.HasPrefix(string(got), "#!/sbin/openrc-run\n"+managedPrefix+ManagedTemplateVersion) {
 		t.Fatalf("应写入新指纹头且保留 shebang:\n%s", string(got)[:120])
 	}
 	if !strings.Contains(string(got), "use net") || strings.Contains(string(got), "need net\n") {

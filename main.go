@@ -18,6 +18,9 @@ import (
 )
 
 func main() {
+	// 服务脚本头部版本必须与二进制版本一致（发布时由 ldflags 注入 config.Version）。
+	sys.ManagedTemplateVersion = config.Version
+
 	dir := flag.String("dir", "", "数据目录（默认 /usr/local/etc/argoz）")
 	daemonMode := flag.Bool("d", false, "守护进程模式（无菜单，供 systemd/OpenRC 托管）")
 	supervise := flag.Bool("supervise", false, "自守护模式：拉起并看护 daemon（容器无 init 时用）")
@@ -137,6 +140,10 @@ func runDaemon(dir string) error {
 	e.Start()
 	e.StartHealth()
 	defer e.Shutdown()
+
+	// 新版本首次启动时异步迁移服务脚本：升级由旧二进制执行，它不认识新版本的
+	// 迁移逻辑，挂在这里才能让 <v1.6.0 的机器一次升级到位。不阻塞启动。
+	go sys.EnsureUnitsMigratedOnce(cfg.Dir())
 
 	logx.LogInfo("%s %s daemon 已启动，节点 %d 个，配置目录 %s",
 		config.AppName, config.Version, len(cfg.Nodes), cfg.Dir())

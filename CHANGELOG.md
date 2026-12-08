@@ -2,6 +2,16 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.6.2] - 2026-12-09
+
+### 修复
+
+- **服务脚本迁移改到「新版本首次启动」**：升级的执行者是旧版本二进制，它不认识迁移逻辑，所以 <v1.6.0 升到 v1.6.x 需要跑两次 `argoz update --force`。现在 daemon 启动后（RPC/心跳就绪之后）在后台 goroutine 里执行一次 `EnsureUnitsMigratedOnce`，与升级路径共用 `MigrateManagedUnits`；每个二进制版本最多尝试一次，结果记入 `<数据目录>/units_migrated.json`，不会在重启循环里反复改写系统文件。**v1.6.2 起不再需要跑两次。**
+  - 非 root / 未使用 systemd·OpenRC / 未安装脚本 / 用户改过脚本都会写明确日志（非 root 为 warn，面板可见），不再静默跳过。
+  - 迁移失败由 `MigrateManagedUnits` 立即回滚脚本，结果记 `failed`，同一版本不再重试。
+  - 迁移成功后不重启服务，脚本改动下次重启生效。
+- **脚本头部版本与二进制版本一致**：`managedTemplateVersion` 常量换成 `sys.ManagedTemplateVersion`，main 启动时用 `config.Version` 覆盖；「已是当前模板」判定改为「头部版本 == 当前版本且正文哈希一致」，版本不同即使正文相同也会刷新头部（旧 v1.6.0 头部会被改写为当前版本）。
+
 ## [1.6.1] - 2026-12-09
 
 ### 修复

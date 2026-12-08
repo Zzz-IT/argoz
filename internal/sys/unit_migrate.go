@@ -64,8 +64,8 @@ func MigrateManagedUnits(dataDir string) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("已安装的服务脚本不是官方模板（可能被手动修改），未改动 %s；新模板已写入 %s，请自行比对后替换", path, newPath)}, nil
 	}
-	if isCurrentUnitBody(kind, canonical) {
-		return []string{fmt.Sprintf("服务脚本已是最新模板（%s），无需迁移", path)}, nil
+	if isCurrentUnitHeader(installed) {
+		return []string{fmt.Sprintf("服务脚本已是最新模板（%s）", path)}, nil
 	}
 
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
@@ -95,7 +95,7 @@ func MigrateManagedUnits(dataDir string) ([]string, error) {
 		}
 		return nil, fmt.Errorf("迁移后校验失败（迁移前服务为 active），已回滚 %s 并保留备份 %s", path, backup)
 	}
-	return []string{fmt.Sprintf("已迁移服务脚本 %s → %s（备份 %s），重启服务后生效", path, managedTemplateVersion, backup)}, nil
+	return []string{fmt.Sprintf("已迁移服务脚本 %s → %s（备份 %s），重启服务后生效", path, ManagedTemplateVersion, backup)}, nil
 }
 
 func renderUnit(kind Kind, bin, dir string) string {
@@ -178,7 +178,7 @@ func unitDiffText(bin, dir string) (string, error) {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "已安装: %s\n", path)
-	fmt.Fprintf(&b, "当前模板: %s（按 %s / %s 渲染）\n\n", managedTemplateVersion, instBin, instDir)
+	fmt.Fprintf(&b, "当前模板: %s（按 %s / %s 渲染）\n\n", ManagedTemplateVersion, instBin, instDir)
 	leftW := 46
 	fmt.Fprintf(&b, "%-*s | %s\n", leftW, "已安装", "当前模板")
 	b.WriteString(strings.Repeat("-", leftW) + "-+-" + strings.Repeat("-", leftW) + "\n")
