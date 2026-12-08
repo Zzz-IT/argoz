@@ -59,16 +59,26 @@ func renderHistoricalOpenRC(bin, dir string) string {
 
 func TestTemplateFingerprints(t *testing.T) {
 	for name, raw := range map[string]string{"systemd": systemdServiceTemplate, "openrc": openrcServiceTemplate} {
-		first, rest, ok := strings.Cut(raw, "\n")
-		if !ok || !strings.HasPrefix(first, managedPrefix) {
-			t.Fatalf("%s 模板缺少指纹头: %q", name, first)
+		var header string
+		for _, l := range strings.Split(raw, "\n") {
+			if strings.HasPrefix(l, managedPrefix) {
+				header = l
+				break
+			}
 		}
-		if !strings.Contains(first, " "+managedTemplateVersion+" ") {
-			t.Fatalf("%s 模板版本标记异常: %q", name, first)
+		if header == "" {
+			t.Fatalf("%s 模板缺少指纹头", name)
 		}
-		if !strings.HasSuffix(first, "sha256:"+bodyHash(rest)) {
-			t.Fatalf("%s 模板指纹与正文不符: %q", name, first)
+		if !strings.Contains(header, " "+managedTemplateVersion+" ") {
+			t.Fatalf("%s 模板版本标记异常: %q", name, header)
 		}
+		if !strings.HasSuffix(header, "sha256:"+bodyHash(templateBody(raw))) {
+			t.Fatalf("%s 模板指纹与正文不符: %q", name, header)
+		}
+	}
+	// OpenRC 脚本必须以 shebang 开头，否则 rc-service 会 exec format error。
+	if !strings.HasPrefix(openrcServiceTemplate, "#!/sbin/openrc-run\n"+managedPrefix) {
+		t.Fatalf("openrc 模板的指纹头必须位于 shebang 之后，实际开头: %q", openrcServiceTemplate[:60])
 	}
 	// 渲染后指纹覆盖渲染正文，且自定义路径能归类回官方模板。
 	u := renderSystemdUnit("/opt/argoz/bin/argoz", "/srv/argoz")
@@ -81,8 +91,7 @@ func TestTemplateFingerprints(t *testing.T) {
 		t.Fatal("自定义路径渲染后应能匹配当前官方模板")
 	}
 	o := renderOpenRC("/opt/argoz/bin/argoz", "/srv/argoz")
-	_, obody, _ := strings.Cut(o, "\n")
-	if !isCurrentUnitBody(KindOpenRC, canonicalUnitBody(KindOpenRC, obody, "/opt/argoz/bin/argoz", "/srv/argoz")) {
+	if !isCurrentUnitBody(KindOpenRC, canonicalUnitBody(KindOpenRC, templateBody(o), "/opt/argoz/bin/argoz", "/srv/argoz")) {
 		t.Fatal("OpenRC 自定义路径渲染后应能匹配当前官方模板")
 	}
 }
@@ -120,8 +129,8 @@ func TestMigrateRewritesOfficialUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(got), managedPrefix+managedTemplateVersion) {
-		t.Fatalf("应写入新指纹头:\n%s", string(got))
+	if !strings.HasPrefix(string(got), "#!/sbin/openrc-run\n"+managedPrefix+managedTemplateVersion) {
+		t.Fatalf("应写入新指纹头且保留 shebang:\n%s", string(got)[:120])
 	}
 	if !strings.Contains(string(got), "use net") || strings.Contains(string(got), "need net\n") {
 		t.Fatalf("应写入新模板（use net）:\n%s", string(got))

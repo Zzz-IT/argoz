@@ -2,6 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.6.1] - 2026-12-09
+
+### 修复
+
+- **OpenRC 服务脚本指纹头把 shebang 顶掉，导致 rc-service exec format error**：v1.6.0 把 `# argoz:managed ...` 写在 `#!/sbin/openrc-run` 之前，`rc-service argoz status` 立即报 `Failed executing '/etc/init.d/argoz': Exec format error`，自动迁移因此校验失败并回滚（现场升级时发现）。现在指纹头固定插在 shebang 之后；`templateBody` 按行移除指纹头，systemd/OpenRC 渲染与历史模板比对逻辑不变。
+- 新增回归断言：OpenRC 模板与迁移结果的首行必须是 shebang，第二行才是指纹头。
+
 ## [1.6.0] - 2026-12-09
 
 ### 修复
