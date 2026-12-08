@@ -91,6 +91,12 @@ type Settings struct {
 	// AutoUpdateCloudflared 正常模式下后台检查并替换 cloudflared 二进制。
 	// 同样在低内存模式强制忽略；替换不重启正在运行的隧道，新版本下次启动生效。
 	AutoUpdateCloudflared bool `json:"auto_update_cloudflared"`
+	// ProbeEnabled 长退避期间用轻量 TCP 探测提前唤醒重试（默认开启）。
+	ProbeEnabled bool `json:"probe_enabled"`
+	// ProbeTarget 覆盖探测目标（host:port）。为空时按隧道类型自动选择：
+	// 临时隧道 <domain>:443、固定隧道 <tunnelID>.cfargotunnel.com:7844，
+	// 都拿不到才回退 1.1.1.1:443。
+	ProbeTarget string `json:"probe_target,omitempty"`
 }
 
 func (s Settings) KeepaliveDur() time.Duration {
@@ -207,6 +213,7 @@ func defaultSettingsForTotalMemory(totalMB int) Settings {
 		// 普通机器默认开启后台自更新；小内存机器在下面显式关掉，保持手动升级。
 		AutoUpdateSelf:        true,
 		AutoUpdateCloudflared: true,
+		ProbeEnabled:          true,
 	}
 	if totalMB > 0 && totalMB <= LowMemoryThresholdMB {
 		s.MaxConns = 24
@@ -294,6 +301,11 @@ func (c *Config) fixup() {
 		c.Settings.AutoUpdateSelf = d.AutoUpdateSelf
 		c.Settings.AutoUpdateCloudflared = d.AutoUpdateCloudflared
 		c.Version = 3
+	}
+	// v4：新增退避探测开关。老配置没有该 key（零值 false），按默认开启补齐。
+	if c.Version < 4 {
+		c.Settings.ProbeEnabled = d.ProbeEnabled
+		c.Version = 4
 	}
 	if c.Settings.Listen == "" {
 		c.Settings.Listen = d.Listen

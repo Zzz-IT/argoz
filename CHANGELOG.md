@@ -2,6 +2,22 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.6.0] - 2026-12-09
+
+### 新增
+
+- **服务脚本按指纹安全自动迁移**：`argoz.service` / `argoz.openrc` 模板头部写入 `# argoz:managed <version> sha256:<hex-of-body>`；二进制内嵌「当前 + 最近几版」官方模板哈希表（`officialUnitTemplates`，新版本只追加一项）。`argoz update`（含后台自更新）替换二进制成功后，用**新二进制**执行 `argoz service migrate-units`：
+  - 已安装脚本命中任一官方历史模板 → 重写为新模板（保留原安装路径；systemd 补 `daemon-reload`，OpenRC 保留运行级别），提示重启生效。
+  - 未命中（用户改过）→ 不改动文件，写 `<unit>.new` 提示比对。
+  - 事务性：改写前备份 `<数据目录>/unit.bak`，改写后用 `systemctl is-active` / `rc-service argoz status` 校验，失败立即回滚并告警；仅 root 且存在已安装脚本时才尝试。
+  - 新增 `argoz service diff`：并排显示已安装脚本与当前模板差异。
+- **退避探测目标改为隧道自身边缘**：临时隧道探 `<domain>:443`，固定隧道从 Token 解出 tunnelID 后探 `<tunnelID>.cfargotunnel.com:7844`，都拿不到才回退 `1.1.1.1:443`；连续 20 次探测失败（约 5 分钟）自动停探，只保留定时器并写一条 debug。设置页新增「13 退避探测」「14 探测目标」（`probe_enabled` / `probe_target`）。
+- **crontab 兜底改为确认后写入**：有 tty 时先列出两行并要求确认；无 tty 只打印不写。写入前把整份 root crontab 备份到 `<数据目录>/crontab.bak.<时间戳>`（保留最近 5 份），并记录安装后内容；卸载时当前 crontab 与安装后一致则整体还原（安装前没有 crontab 则整体删除），否则只删除本程序的两行标记。
+
+### 变更
+
+- 配置升到 v4：老配置补齐 `probe_enabled=true` 默认值。
+
 ## [1.5.2] - 2026-12-09
 
 ### 修复

@@ -56,14 +56,16 @@ func renderSystemdUnit(bin, dir string) string {
 	unit := strings.Replace(systemdServiceTemplate,
 		"ExecStart=/usr/local/bin/argoz -d",
 		"ExecStart="+systemdArg(bin)+" -d -dir "+systemdArg(dir), 1)
-	return strings.ReplaceAll(unit, "ReadWritePaths=/usr/local/etc/argoz", "ReadWritePaths="+systemdArg(dir))
+	unit = strings.ReplaceAll(unit, "ReadWritePaths=/usr/local/etc/argoz", "ReadWritePaths="+systemdArg(dir))
+	return stampUnit(KindSystemd, templateBody(unit))
 }
 
 func renderOpenRC(bin, dir string) string {
 	script := strings.Replace(openrcServiceTemplate,
 		`command="/usr/local/bin/argoz"`,
 		`command="`+bin+`"`, 1)
-	return strings.Replace(script, `command_args="-d"`, `command_args="-d -dir `+shellArg(dir)+`"`, 1)
+	script = strings.Replace(script, `command_args="-d"`, `command_args="-d -dir `+shellArg(dir)+`"`, 1)
+	return stampUnit(KindOpenRC, templateBody(script))
 }
 
 func RunServiceCommand(name string, args ...string) error {
@@ -259,7 +261,7 @@ func printFallbackStatusIfAny(dir string) {
 	}
 }
 
-func ServiceUninstall() error {
+func ServiceUninstall(dir string) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("当前系统不支持服务卸载")
 	}
@@ -271,7 +273,7 @@ func ServiceUninstall() error {
 		lines = append(lines, fmt.Sprintf(f, a...))
 	}
 	RemoveService(logf)
-	RemoveFallbacks(logf)
+	RemoveFallbacks(dir, logf)
 	if len(lines) == 0 {
 		fmt.Println("没有发现已安装的 systemd/OpenRC 服务或自守护兜底")
 		return nil
@@ -299,7 +301,7 @@ func ReportShortcut(bin string) {
 
 func RunServiceCommandLine(args []string, defaultDir string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Println("用法: argoz service install|status|uninstall [-bin PATH] [-dir DIR] [--no-start]")
+		fmt.Println("用法: argoz service install|status|uninstall|diff [-bin PATH] [-dir DIR] [--no-start]")
 		return nil
 	}
 	switch args[0] {
@@ -337,16 +339,51 @@ func RunServiceCommandLine(args []string, defaultDir string) error {
 
 	case "uninstall":
 		fs := flag.NewFlagSet("service uninstall", flag.ContinueOnError)
-		_ = fs.String("dir", defaultDir, "数据目录")
+		dir := fs.String("dir", defaultDir, "数据目录")
 		if err := fs.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
 			}
 			return err
 		}
-		return ServiceUninstall()
+		return ServiceUninstall(*dir)
+
+	case "migrate-units":
+		fs := flag.NewFlagSet("service migrate-units", flag.ContinueOnError)
+		dir := fs.String("dir", defaultDir, "数据目录")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		lines, err := MigrateManagedUnits(*dir)
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+		return err
+
+	case "diff":
+		fs := flag.NewFlagSet("service diff", flag.ContinueOnError)
+		bin := fs.String("bin", "", "argoz 二进制路径（默认当前可执行文件）")
+		dir := fs.String("dir", defaultDir, "数据目录")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		b := strings.TrimSpace(*bin)
+		if b == "" {
+			exe, err := os.Executable()
+			if err != nil {
+				return fmt.Errorf("定位当前二进制失败: %w", err)
+			}
+			b = exe
+		}
+		return ServiceDiff(b, *dir)
 
 	default:
-		return fmt.Errorf("未知 service 子命令: %s（可用: install/status/uninstall）", args[0])
+		return fmt.Errorf("未知 service 子命令: %s（可用: install/status/uninstall/diff/migrate-units）", args[0])
 	}
 }

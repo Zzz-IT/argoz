@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -113,7 +115,7 @@ func TestWaitRetryProbeWakesEarly(t *testing.T) {
 	tun := &Tunnel{eng: e, id: "wake"}
 
 	oldProbe, oldEvery := retryProbe, retryProbeEvery
-	retryProbe = func(context.Context) error { return nil }
+	retryProbe = func(context.Context, string) error { return nil }
 	retryProbeEvery = 20 * time.Millisecond
 	t.Cleanup(func() { retryProbe, retryProbeEvery = oldProbe, oldEvery })
 
@@ -133,7 +135,7 @@ func TestWaitRetryShortDelaySkipsProbe(t *testing.T) {
 
 	oldProbe := retryProbe
 	calls := 0
-	retryProbe = func(context.Context) error { calls++; return nil }
+	retryProbe = func(context.Context, string) error { calls++; return nil }
 	t.Cleanup(func() { retryProbe = oldProbe })
 
 	start := time.Now()
@@ -279,5 +281,106 @@ func TestClassifyStartError(t *testing.T) {
 	}
 	if kind := classifyStartError(fmt.Errorf("启动 cloudflared 失败: permission denied")); kind == tunnelFailureBinaryFatal {
 		t.Fatalf("纯文本 permission denied 不应判永久，实际 %v", kind)
+	}
+}
+
+func TestTunnelIDFromToken(t *testing.T) {
+	payload := `{"a":"acc","t":"abcd-1234","s":"secret"}`
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding} {
+		if got := tunnelIDFromToken(enc.EncodeToString([]byte(payload))); got != "abcd-1234" {
+			t.Fatalf("应解出 tunnel ID，实际 %q", got)
+		}
+	}
+	for _, bad := range []string{"", "not-base64!!", base64.StdEncoding.EncodeToString([]byte("not json"))} {
+		if got := tunnelIDFromToken(bad); got != "" {
+			t.Fatalf("非法 Token 应返回空，实际 %q", got)
+		}
+	}
+}
+
+func TestProbeTargetSelection(t *testing.T) {
+	e, _ := newTestEngine(t)
+	e.cfg.Nodes = []*Node{
+		{ID: "temp", Name: "temp", Tunnel: TunnelCfg{Mode: "temp", Domain: "demo.trycloudflare.com"}},
+		{ID: "fixed", Name: "fixed", Tunnel: TunnelCfg{Mode: "fixed", Token: base64.StdEncoding.EncodeToString([]byte(`{"t":"tid-9"}`))}},
+		{ID: "bare", Name: "bare", Tunnel: TunnelCfg{Mode: "temp"}},
+	}
+	cases := map[string]string{
+		"temp":  "demo.trycloudflare.com:443",
+		"fixed": "tid-9.cfargotunnel.com:7844",
+		"bare":  defaultProbeTarget,
+	}
+	for id, want := range cases {
+		tun := &Tunnel{eng: e, id: id}
+		if got, ok := tun.probeTarget(); !ok || got != want {
+			t.Fatalf("%s 探测目标应为 %q，实际 %q ok=%v", id, want, got, ok)
+		}
+	}
+
+	// 目标覆盖：显式 host:port 优先。
+	s := e.Settings()
+	s.ProbeTarget = "edge.example.com:9999"
+	if err := e.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := (&Tunnel{eng: e, id: "temp"}).probeTarget(); got != "edge.example.com:9999" {
+		t.Fatalf("覆盖目标未生效: %q", got)
+	}
+
+	// 关闭探测：返回 ok=false。
+	s.ProbeEnabled = false
+	if err := e.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := (&Tunnel{eng: e, id: "temp"}).probeTarget(); ok {
+		t.Fatal("关闭探测后不应返回目标")
+	}
+}
+
+func TestWaitRetryDisablesProbeAfterFailures(t *testing.T) {
+	e, _ := newTestEngine(t)
+	e.cfg.Nodes = []*Node{{ID: "n", Name: "n", Tunnel: TunnelCfg{Mode: "temp", Domain: "probe.test"}}}
+	tun := &Tunnel{eng: e, id: "n"}
+
+	oldProbe, oldEvery, oldMin := retryProbe, retryProbeEvery, retryProbeMinDelay
+	calls := 0
+	retryProbe = func(context.Context, string) error { calls++; return errors.New("dial failed") }
+	retryProbeEvery = 5 * time.Millisecond
+	retryProbeMinDelay = time.Millisecond
+	t.Cleanup(func() { retryProbe, retryProbeEvery, retryProbeMinDelay = oldProbe, oldEvery, oldMin })
+
+	if tun.waitRetry(context.Background(), 200*time.Millisecond) {
+		t.Fatal("不应因取消返回")
+	}
+	if calls != probeDisableAfter {
+		t.Fatalf("连续失败 %d 次后应停探，实际探测 %d 次", probeDisableAfter, calls)
+	}
+	if !tun.probeDisabled {
+		t.Fatal("停探后 probeDisabled 应为 true")
+	}
+}
+
+func TestWaitRetryProbeDisabledBySetting(t *testing.T) {
+	e, _ := newTestEngine(t)
+	e.cfg.Nodes = []*Node{{ID: "n", Name: "n", Tunnel: TunnelCfg{Mode: "temp", Domain: "probe.test"}}}
+	s := e.Settings()
+	s.ProbeEnabled = false
+	if err := e.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	tun := &Tunnel{eng: e, id: "n"}
+
+	oldProbe, oldEvery, oldMin := retryProbe, retryProbeEvery, retryProbeMinDelay
+	calls := 0
+	retryProbe = func(context.Context, string) error { calls++; return nil }
+	retryProbeEvery = 5 * time.Millisecond
+	retryProbeMinDelay = time.Millisecond
+	t.Cleanup(func() { retryProbe, retryProbeEvery, retryProbeMinDelay = oldProbe, oldEvery, oldMin })
+
+	if tun.waitRetry(context.Background(), 60*time.Millisecond) {
+		t.Fatal("不应因取消返回")
+	}
+	if calls != 0 {
+		t.Fatalf("关闭探测后不应 dial，实际 %d 次", calls)
 	}
 }
