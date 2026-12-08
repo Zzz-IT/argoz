@@ -49,9 +49,10 @@ depend() {
 
 // templateBody 去掉指纹头后的正文；没有指纹头时原样返回。
 func templateBody(raw string) string {
-	if strings.HasPrefix(raw, managedPrefix) {
-		if i := strings.IndexByte(raw, '\n'); i >= 0 {
-			return raw[i+1:]
+	lines := strings.Split(raw, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, managedPrefix) {
+			return strings.Join(append(append([]string{}, lines[:i]...), lines[i+1:]...), "\n")
 		}
 	}
 	return raw
@@ -165,6 +166,13 @@ func flagValue(fields []string, flag string) string {
 }
 
 // stampUnit 给渲染后的正文加上指纹头（哈希覆盖正文本身）。
+// OpenRC 脚本的 shebang 必须留在第一行，指纹头插在它后面。
 func stampUnit(kind Kind, body string) string {
-	return managedPrefix + managedTemplateVersion + " sha256:" + bodyHash(body) + "\n" + body
+	header := managedPrefix + managedTemplateVersion + " sha256:" + bodyHash(body)
+	if kind == KindOpenRC && strings.HasPrefix(body, "#!") {
+		if i := strings.IndexByte(body, '\n'); i >= 0 {
+			return body[:i+1] + header + "\n" + body[i+1:]
+		}
+	}
+	return header + "\n" + body
 }
