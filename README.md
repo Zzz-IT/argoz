@@ -228,7 +228,7 @@ L0 连接级    30s WS ping + 5m 空闲超时         → 断单条会话
 L1 监听级    15s 本地探针，连续 3 次失败         → 重建 listener（端口可漂移）
 L2 进程级    cloudflared 退出                   → 2s/4s/8s → 3min×20 → 10min 分层重试
 L3 端到端    60s(有流量) / 3min(空闲) HTTPS 探针 → 连续 2 次失败重启隧道
-L4 进程自愈  5min 采样 goroutine/fd             → 泄漏则退出交 systemd/OpenRC 拉起
+L4 进程自愈  5min 采样 goroutine/fd（扣连接开销）→ 地板连续 3 窗口抬升告警+profile；6 窗口才退出
 L5 外部守护  systemd Restart=always / OpenRC supervise-daemon
 ```
 

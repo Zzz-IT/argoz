@@ -2,6 +2,9 @@ package core
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,5 +169,107 @@ func TestRetryHint(t *testing.T) {
 	}
 	if got := retryHint(NodeStatus{NextRetry: time.Now().Add(-time.Second)}); !contains(got, "即将重试") {
 		t.Fatalf("过期重试提示异常: %q", got)
+	}
+}
+
+// 流量突发：窗口起点在谷底、终点在高峰，但窗口内地板没有抬升 -> 不触发。
+func TestRuntimeLeakIgnoresTrafficSpike(t *testing.T) {
+	now := time.Now()
+	samples := []runtimeSample{
+		{at: now.Add(-10 * time.Minute), gor: 13, fd: 12, conns: 0},
+		{at: now.Add(-5 * time.Minute), gor: 268, fd: 114, conns: 100},
+		{at: now, gor: 13, fd: 12, conns: 0},
+	}
+	var base leakBaseline
+	for _, s := range samples {
+		base.observe(s)
+	}
+	v := assessRuntimeLeak(samples, base)
+	if v.escalated {
+		t.Fatalf("流量突发不应触发：gor+%d fd+%d", v.gorRise, v.fdRise)
+	}
+}
+
+// 突发期间（窗口内全部是高峰）也不触发：扣除活跃连接对应的正常增长。
+func TestRuntimeLeakSubtractsActiveConnections(t *testing.T) {
+	now := time.Now()
+	samples := []runtimeSample{
+		{at: now.Add(-10 * time.Minute), gor: 300, fd: 220, conns: 100},
+		{at: now.Add(-5 * time.Minute), gor: 310, fd: 225, conns: 100},
+		{at: now, gor: 305, fd: 222, conns: 100},
+	}
+	base := leakBaseline{gor: 13, fd: 12, ok: true} // 空闲时的基线
+	v := assessRuntimeLeak(samples, base)
+	if v.escalated {
+		t.Fatalf("活跃连接带来的增长应被扣除：gor+%d fd+%d", v.gorRise, v.fdRise)
+	}
+}
+
+// 真泄漏：地板持续抬升 -> 触发。
+func TestRuntimeLeakEscalatesOnSustainedFloorRise(t *testing.T) {
+	now := time.Now()
+	base := leakBaseline{gor: 13, fd: 12, ok: true}
+	for i := 0; i < 3; i++ {
+		floor := 300 + i*20
+		samples := []runtimeSample{
+			{at: now.Add(-10 * time.Minute), gor: floor, fd: 60, conns: 0},
+			{at: now.Add(-5 * time.Minute), gor: floor + 5, fd: 62, conns: 0},
+			{at: now, gor: floor + 3, fd: 61, conns: 0},
+		}
+		if v := assessRuntimeLeak(samples, base); !v.escalated {
+			t.Fatalf("地板抬升 +%d 应触发，实际 gor+%d fd+%d", floor, v.gorRise, v.fdRise)
+		}
+	}
+}
+
+// 连续窗口语义：3 个窗口告警不退出，6 个窗口才作为最后手段退出。
+func TestLeakStreakActions(t *testing.T) {
+	cases := map[int]leakAction{
+		0: leakNone,
+		1: leakAlert,
+		2: leakAlert,
+		3: leakAlert,
+		5: leakAlert,
+		6: leakExit,
+		9: leakExit,
+	}
+	for streak, want := range cases {
+		if got := leakActionFor(streak); got != want {
+			t.Fatalf("streak=%d 应为 %v，实际 %v", streak, want, got)
+		}
+	}
+}
+
+// 基线只记录历史最低点：泄漏期间的新高不会把基线抬高。
+func TestLeakBaselineNeverRises(t *testing.T) {
+	var b leakBaseline
+	b.observe(runtimeSample{gor: 20, fd: 15})
+	b.observe(runtimeSample{gor: 500, fd: 300})
+	b.observe(runtimeSample{gor: 400, fd: 260})
+	if b.gor != 20 || b.fd != 15 {
+		t.Fatalf("基线应保持最低点，实际 gor=%d fd=%d", b.gor, b.fd)
+	}
+	// 正常回落后基线继续下探。
+	b.observe(runtimeSample{gor: 10, fd: 9})
+	if b.gor != 10 || b.fd != 9 {
+		t.Fatalf("回落后基线应更新为更低值，实际 gor=%d fd=%d", b.gor, b.fd)
+	}
+}
+
+func TestWriteLeakProfile(t *testing.T) {
+	e, dir := newTestEngine(t)
+	path := e.writeLeakProfile()
+	if path == "" {
+		t.Fatal("应写出 goroutine profile")
+	}
+	if filepath.Dir(path) != dir {
+		t.Fatalf("profile 应落在数据目录，实际 %s", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取 profile 失败: %v", err)
+	}
+	if !strings.Contains(string(raw), "goroutine profile") {
+		t.Fatalf("profile 内容异常（前 80 字节）: %q", string(raw[:min(len(raw), 80)]))
 	}
 }
