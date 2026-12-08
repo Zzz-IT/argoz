@@ -55,8 +55,14 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "supervise":
+			if err := runSuperviseCommand(args[1:], dataDir); err != nil {
+				fmt.Fprintln(os.Stderr, "错误:", err)
+				os.Exit(1)
+			}
+			return
 		default:
-			fmt.Fprintf(os.Stderr, "未知命令: %s（可用: service, update, artifact）\n", args[0])
+			fmt.Fprintf(os.Stderr, "未知命令: %s（可用: service, update, artifact, supervise）\n", args[0])
 			os.Exit(2)
 		}
 	}

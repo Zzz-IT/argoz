@@ -30,7 +30,7 @@ func stubFakeCloudflared(t *testing.T) {
 	t.Cleanup(func() { cloudflaredLookup, commandContext = oldLookup, oldCmd })
 }
 
-// 验证：永久性错误 -> 第 2 次起直接进入 60 分钟档，状态为 degraded
+// 验证：永久性错误 -> 第 2 次起直接进入最长档（10 分钟），状态为 degraded
 func TestTunnelHardFailGoesBackoffMax(t *testing.T) {
 	e, _ := newTestEngine(t)
 	stubFakeCloudflared(t)

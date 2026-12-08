@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"argoz/internal/artifact"
@@ -22,28 +24,52 @@ import (
 
 var domainRe = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
 
-const stableRun = 10 * time.Minute
+const (
+	stableRun = 10 * time.Minute
 
-// backoffPolicy 分层重试：快退避 -> 分钟级 -> 小时级
+	// suspectSlowAfter 次连续「从 stderr 文本推断出的权限/二进制类错误」后，
+	// 转入低频重试。这类文本在受限容器（LXC）里常常来自瞬时的 EPERM/EACCES，
+	// 只用来降低重试频率，绝不作为永久停试依据。
+	suspectSlowAfter = 5
+
+	// 退避期间的轻量可达性探测：只有间隔足够长才值得探测，
+	// 单次 3 秒 TCP dial，避免 down/degraded 节点只能干等定时器。
+	retryProbeMinDelay = 30 * time.Second
+	retryProbeTimeout  = 3 * time.Second
+	// probeWakeCooldown 限制「探测提前唤醒」的频率：隧道本身持续故障而公网
+	// 一直可达时，没有冷却就会把 10 分钟退避退化成十几秒一次的循环。
+	probeWakeCooldown = 5 * time.Minute
+)
+
+// backoffPolicy 分层重试：快退避 -> 分钟级 -> 低频重试
 type backoffPolicy struct {
 	fast  []time.Duration
 	slow  time.Duration
 	slowN int
+	// ultra 是普通失败的最长重试间隔。原 60 分钟会在网络恢复后留下
+	// 长达一小时的空窗（daemon 活着但没人重试），降到 10 分钟量级。
 	ultra time.Duration
+	// suspect 是「疑似二进制/权限问题」连续出现后的低频重试间隔，
+	// 永远不会彻底停止重试。
+	suspect time.Duration
 }
 
 func defaultPolicy() backoffPolicy {
 	return backoffPolicy{
-		fast:  []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second},
-		slow:  3 * time.Minute,
-		slowN: 20,
-		ultra: 10 * time.Minute,
+		fast:    []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second},
+		slow:    3 * time.Minute,
+		slowN:   20,
+		ultra:   10 * time.Minute,
+		suspect: 20 * time.Minute,
 	}
 }
 
+// tunnelPolicy 允许测试替换退避阶梯；生产始终是 defaultPolicy。
+var tunnelPolicy = defaultPolicy
+
 // next 计算下一次重试间隔，返回新的计数状态
 func (p backoffPolicy) next(fastIdx, slowCount int, hard bool) (time.Duration, int, int) {
-	// 永久性错误（Token 无效 / 隧道被删）快速跳到小时级
+	// 明确的隧道级永久性错误（Token 无效 / 隧道被删）快速跳到最长档
 	if hard && fastIdx >= 1 {
 		return jitterFn(p.ultra), fastIdx, slowCount
 	}
@@ -69,10 +95,11 @@ var jitterFn = func(d time.Duration) time.Duration {
 	return d - time.Duration(delta) + time.Duration(n%(2*delta))
 }
 
-// isHardFail 判定是否为「重试也没用」的永久性隧道配置错误
+// isHardFail 只认明确的隧道级配置错误，边缘瞬时错误（如 unauthorized）
+// 不再触发最长档退避。
 func isHardFail(msg string) bool {
 	m := strings.ToLower(msg)
-	for _, k := range []string{"1033", "tunnel not found", "no such tunnel", "unauthorized", "invalid tunnel secret", "invalid token", "failed to unmarshal"} {
+	for _, k := range []string{"1033", "tunnel not found", "no such tunnel", "invalid tunnel secret", "invalid token"} {
 		if strings.Contains(m, k) {
 			return true
 		}
@@ -85,6 +112,9 @@ type tunnelFailureKind int
 const (
 	tunnelFailureSoft tunnelFailureKind = iota
 	tunnelFailureBinaryFatal
+	// tunnelFailureBinarySuspect 是从 stderr 文本猜出来的二进制/权限类失败：
+	// 可重试，连续出现只降频、不停试。
+	tunnelFailureBinarySuspect
 	tunnelFailureOOM
 	tunnelFailureStartupTimeout
 )
@@ -101,19 +131,21 @@ type tunnelFailure struct {
 func (e *tunnelFailure) Error() string { return e.msg }
 func (e *tunnelFailure) Unwrap() error { return e.err }
 
-// classifyFailureText is deliberately narrow: ordinary network errors remain
-// soft failures and continue through the existing backoff ladder.
+// binarySuspectMarkers 是 cloudflared 输出里可能指向二进制/权限问题的片段。
+// 它们在非特权容器里同样可能来自瞬时的 EPERM/EACCES（capabilities 受限、
+// socket 选项、/proc 访问），所以只能作为「降频信号」，不能当作永久失败。
+var binarySuspectMarkers = []string{
+	"permission denied", "operation not permitted", "access is denied",
+	"exec format error", "executable file format", "invalid elf", "cannot execute binary file",
+	"not a valid win32 application", "segmentation fault", "sigsegv",
+}
+
+// classifyFailureText 对 cloudflared 的输出/退出文本分类。
+// 关键语义：文本里出现 permission/segfault 只归为可重试的 suspect，
+// 只有 os/exec 层真的无法执行（见 classifyStartError / artifact.IsFatalBinaryError）
+// 才算永久失败。
 func classifyFailureText(s string) tunnelFailureKind {
 	m := strings.ToLower(s)
-	for _, k := range []string{
-		"permission denied", "operation not permitted", "access is denied", "exec format error",
-		"executable file format", "invalid elf", "cannot execute binary file", "not a valid win32 application",
-		"segmentation fault", "sigsegv", "signal: segmentation fault",
-	} {
-		if strings.Contains(m, k) {
-			return tunnelFailureBinaryFatal
-		}
-	}
 	for _, k := range []string{
 		"out of memory", "cannot allocate memory", "oom-kill", "oom kill",
 		"killed process", "signal: killed", "exit status 137", "exit status 9", "memory allocation failed",
@@ -123,7 +155,34 @@ func classifyFailureText(s string) tunnelFailureKind {
 			return tunnelFailureOOM
 		}
 	}
+	for _, k := range binarySuspectMarkers {
+		if strings.Contains(m, k) {
+			return tunnelFailureBinarySuspect
+		}
+	}
 	return tunnelFailureSoft
+}
+
+// classifyStartError 只把 os/exec 层面真正无法执行二进制的错误判为永久失败
+// （ENOEXEC/EACCES/ENOENT 或 artifact 的格式/权限校验错误）。
+// Start 之外的一切 stderr 文本都走可重试分类。
+func classifyStartError(err error) tunnelFailureKind {
+	if err == nil {
+		return tunnelFailureSoft
+	}
+	if artifact.IsFatalBinaryError(err) || isExecStartFatal(err) {
+		return tunnelFailureBinaryFatal
+	}
+	return classifyFailureText(err.Error())
+}
+
+// isExecStartFatal 判定 cmd.Start 返回的是否为「这个文件根本没法执行」。
+// 其他平台一律返回 false：宁可多试，也不因为平台差异永久停试。
+func isExecStartFatal(err error) bool {
+	// os.IsPermission 只匹配带错误类型的权限失败（*PathError 等），不会误伤
+	// cloudflared stderr 里的 "permission denied" 文本。
+	return errors.Is(err, syscall.ENOEXEC) || errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.ENOENT) || os.IsPermission(err)
 }
 
 func classifyTunnelFailure(err error) tunnelFailureKind {
@@ -138,6 +197,8 @@ func classifyTunnelFailure(err error) tunnelFailureKind {
 		switch tf.kind {
 		case tunnelFailureBinaryFatal:
 			return tunnelFailureBinaryFatal
+		case tunnelFailureBinarySuspect:
+			return tunnelFailureBinarySuspect
 		case tunnelFailureOOM:
 			return tunnelFailureOOM
 		case tunnelFailureStartupTimeout:
@@ -170,6 +231,8 @@ type Tunnel struct {
 	lastErr   string
 	nextRetry time.Time
 	restarts  int
+	// lastEarlyWake 只在 run goroutine 里读写，用于探测提前唤醒的冷却。
+	lastEarlyWake time.Time
 
 	wg sync.WaitGroup
 }
@@ -220,9 +283,8 @@ func (t *Tunnel) name() string {
 }
 
 func (t *Tunnel) run(ctx context.Context) {
-	p := defaultPolicy()
-	fastIdx, slowCount := 0, 0
-	oomCount := 0
+	p := tunnelPolicy()
+	var st retryState
 
 	for {
 		if ctx.Err() != nil {
@@ -247,8 +309,8 @@ func (t *Tunnel) run(ctx context.Context) {
 		}
 		kind := classifyTunnelFailure(err)
 
-		// 权限/格式/段错误属于二进制本身损坏，重试不可能自愈。
-		// 保留状态与错误，等待用户修复/重装后通过 RestartTunnel 手动启动。
+		// 只有 os/exec 真的无法执行、或 artifact 校验判定文件损坏时才永久停试。
+		// 从 stderr 文本猜出来的权限/段错误不算（见 classifyFailureText）。
 		if kind == tunnelFailureBinaryFatal {
 			t.mu.Lock()
 			t.lastErr = msg
@@ -258,29 +320,13 @@ func (t *Tunnel) run(ctx context.Context) {
 			t.mu.Unlock()
 			t.eng.SetNodeError(t.id, msg)
 			t.eng.persistLastError(t.id, msg)
-			LogErr("节点 [%s] cloudflared 二进制错误，已停止自动重试: %s；请重装/修复 cloudflared 后手动重启该节点", t.name(), msg)
+			LogErr("节点 [%s] cloudflared 无法执行或二进制校验失败，已停止自动重试: %s；请重装/修复 cloudflared 后手动重启该节点", t.name(), msg)
 			return
 		}
 
-		// 稳定运行超过 10 分钟 -> 计数清零，下次故障从 2s 重来
-		if ranFor >= stableRun {
-			fastIdx, slowCount = 0, 0
-			oomCount = 0
-		}
-
 		var delay time.Duration
-		switch kind {
-		case tunnelFailureOOM:
-			oomCount++
-			delay = oomRetryDelay(oomCount)
-			// 释放已经积累的快速重试计数，OOM 恢复需要更长时间。
-			fastIdx, slowCount = 0, 0
-		default:
-			hard := isHardFail(msg)
-			var fi, sc int
-			delay, fi, sc = p.next(fastIdx, slowCount, hard)
-			fastIdx, slowCount = fi, sc
-		}
+		var note string
+		delay, st, note = planRetry(p, st, kind, msg, ranFor)
 
 		t.mu.Lock()
 		t.lastErr = msg
@@ -296,16 +342,112 @@ func (t *Tunnel) run(ctx context.Context) {
 		t.eng.SetNodeError(t.id, msg)
 		t.eng.persistLastError(t.id, msg)
 
-		if kind == tunnelFailureOOM {
+		switch {
+		case kind == tunnelFailureOOM:
 			LogWarn("节点 [%s] cloudflared 疑似 OOM/被系统杀死，延长退避：%s；%s 后重试", t.name(), msg, roundDelay(delay))
-		} else {
+		case note != "":
+			LogWarn("节点 [%s] 隧道异常：%s；%s（约 %s 后重试，不会停止重试）", t.name(), msg, note, roundDelay(delay))
+		default:
 			LogWarn("节点 [%s] 隧道异常：%s；%s 后重试", t.name(), msg, roundDelay(delay))
 		}
 
+		if t.waitRetry(ctx, delay) {
+			return
+		}
+	}
+}
+
+// retryState 记录连续失败的重试阶梯位置。
+type retryState struct {
+	fastIdx   int
+	slowCount int
+	oomCount  int
+	suspect   int
+}
+
+// planRetry 计算下一次重试间隔并推进阶梯计数。
+// 稳定运行 10 分钟后计数清零（沿用原有语义）；疑似二进制/权限文本连续
+// suspectSlowAfter 次后转入低频重试，但始终保留重试。
+func planRetry(p backoffPolicy, st retryState, kind tunnelFailureKind, msg string, ranFor time.Duration) (time.Duration, retryState, string) {
+	if ranFor >= stableRun {
+		st = retryState{}
+	}
+	switch kind {
+	case tunnelFailureOOM:
+		st.oomCount++
+		// 释放已经积累的快速重试计数，OOM 恢复需要更长时间。
+		st.fastIdx, st.slowCount = 0, 0
+		return oomRetryDelay(st.oomCount), st, ""
+	case tunnelFailureBinarySuspect:
+		st.suspect++
+	default:
+		st.suspect = 0
+	}
+
+	hard := kind == tunnelFailureSoft && isHardFail(msg)
+	delay, fi, sc := p.next(st.fastIdx, st.slowCount, hard)
+	st.fastIdx, st.slowCount = fi, sc
+
+	note := ""
+	if kind == tunnelFailureBinarySuspect && st.suspect >= suspectSlowAfter {
+		delay = jitterFn(p.suspect)
+		note = fmt.Sprintf("cloudflared 输出疑似权限/二进制错误，已连续 %d 次；容器里的瞬时 EPERM/EACCES 也可能这样报，故降级为低频重试而不是停试", st.suspect)
+	}
+	return delay, st, note
+}
+
+// retryProbe 低成本可达性探测：只判断「网络是否已经能出去」，
+// 用于在长退避期间提前唤醒。默认对 Cloudflare 1.1.1.1:443 做一次 TCP dial。
+var retryProbe = func(ctx context.Context) error {
+	d := net.Dialer{Timeout: retryProbeTimeout}
+	conn, err := d.DialContext(ctx, "tcp", "1.1.1.1:443")
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+// retryProbeEvery 是长退避期间的探测间隔；测试可缩短。
+var retryProbeEvery = 15 * time.Second
+
+// waitRetry 等待退避结束，返回 true 表示 ctx 被取消。
+// 间隔较长时用 retryProbe 提前唤醒：L3 端到端探针只在 state=="up" 时运行，
+// down/degraded 节点否则只能干等定时器，网络恢复后最长仍要等满一个 ultra 周期。
+func (t *Tunnel) waitRetry(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() != nil
+	}
+	if delay < retryProbeMinDelay || time.Since(t.lastEarlyWake) < probeWakeCooldown {
 		select {
 		case <-ctx.Done():
-			return
+			return true
 		case <-time.After(delay):
+			return false
+		}
+	}
+
+	started := time.Now()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	tick := time.NewTicker(retryProbeEvery)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-timer.C:
+			return false
+		case <-tick.C:
+			pctx, cancel := context.WithTimeout(ctx, retryProbeTimeout)
+			err := retryProbe(pctx)
+			cancel()
+			if err == nil {
+				t.lastEarlyWake = time.Now()
+				LogInfo("节点 [%s] 退避期间探测到网络已可达，提前重试（原计划 %s 后，已等 %s）",
+					t.name(), roundDelay(delay), roundDelay(time.Since(started)))
+				return false
+			}
 		}
 	}
 }
@@ -318,6 +460,12 @@ func roundDelay(d time.Duration) string {
 }
 
 func (t *Tunnel) runOnce(ctx context.Context) error {
+	// Pdeathsig 是在「创建子进程的那个 OS 线程」退出时投递的（见 proc_linux.go）。
+	// 把整个 cloudflared 生命周期固定在当前线程上，避免运行时回收 M 时误杀
+	// 仍然健康的 cloudflared；代价是每条活跃隧道多占用一个 OS 线程。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	node, ok := t.eng.Node(t.id)
 	if !ok {
 		return errors.New("节点不存在")
@@ -346,7 +494,7 @@ func (t *Tunnel) runOnce(ctx context.Context) error {
 
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
-		kind := classifyFailureText(err.Error())
+		kind := classifyStartError(err)
 		return &tunnelFailure{kind: kind, msg: fmt.Sprintf("启动 cloudflared 失败: %v", err), err: err}
 	}
 
@@ -437,7 +585,7 @@ func (t *Tunnel) runOnce(ctx context.Context) error {
 	}
 	if msg := summariseCloudflared(tail); msg != "" {
 		kind := classifyFailureText(fullText + "\n" + errorString(waitErr))
-		if (kind == tunnelFailureBinaryFatal || kind == tunnelFailureOOM) && waitErr != nil && !strings.Contains(msg, waitErr.Error()) {
+		if (kind == tunnelFailureBinarySuspect || kind == tunnelFailureOOM) && waitErr != nil && !strings.Contains(msg, waitErr.Error()) {
 			msg += "；" + waitErr.Error()
 		}
 		return &tunnelFailure{kind: kind, msg: msg, err: waitErr}

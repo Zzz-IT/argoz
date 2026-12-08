@@ -87,12 +87,13 @@ func TestIsHardFail(t *testing.T) {
 		"failed to authenticate: invalid tunnel secret",
 		"error 1033",
 		"tunnel not found",
-		"Unauthorized",
 	}
 	soft := []string{
 		"connection reset by peer",
 		"network is unreachable",
 		"等待 Cloudflare 分配域名超时",
+		// 宽泛的 unauthorized 可能来自 CF 边缘瞬时抖动，不再触发最长档退避。
+		"Unauthorized",
 	}
 	for _, s := range hard {
 		if !isHardFail(s) {

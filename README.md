@@ -18,7 +18,7 @@
 - **临时隧道**（trycloudflare 自动域名，漂移自动回写）与**固定隧道**（Token + 自有域名）
 - **链接与 Clash 同源生成**，OSC 52 直达剪贴板，也可导出 `nodes.txt`
 - **热生效**：增删改节点不重启进程；端口被占用自动顺延
-- **5 级保活 + 分层重试**：2s→4s→8s→3min×20→60min，±20% 抖动，稳定 10 分钟清零
+- **5 级保活 + 分层重试**：2s→4s→8s→3min×20→10min，±20% 抖动，稳定 10 分钟清零；疑似权限/二进制文本连续 5 次后转 20min 低频重试，不会停试
 - **端到端探针**：有流量时 60s、空闲 3min 探测域名，连续失败重启隧道
 - **日志**：4 级过滤、5MB 轮转、面板内可查
 - **UDP（仅 mihomo VLESS）**：设置页可选开启，按 mihomo 规则选择性转发；默认关闭
@@ -225,13 +225,14 @@ argoz/
 ```
 L0 连接级    30s WS ping + 5m 空闲超时         → 断单条会话
 L1 监听级    15s 本地探针，连续 3 次失败         → 重建 listener（端口可漂移）
-L2 进程级    cloudflared 退出                   → 2s/4s/8s → 3min×20 → 60min 分层重试
+L2 进程级    cloudflared 退出                   → 2s/4s/8s → 3min×20 → 10min 分层重试
 L3 端到端    60s(有流量) / 3min(空闲) HTTPS 探针 → 连续 2 次失败重启隧道
 L4 进程自愈  5min 采样 goroutine/fd             → 泄漏则退出交 systemd/OpenRC 拉起
 L5 外部守护  systemd Restart=always / OpenRC supervise-daemon
 ```
 
-- **永久性错误**（1033 / tunnel not found / Token 无效）第 2 次起直接转 60 分钟重试
+- **永久性错误**（1033 / tunnel not found / Token 无效）第 2 次起直接转最长档（10 分钟）重试
+- **疑似二进制错误可重试**：stderr 里的 permission/segfault 文本不再永久停试，连续 5 次后转 20 分钟低频重试
 - **每小时全量巡检**：所有节点重跑 L1 + L3，纠正状态机漂移
 - **崩溃退避**：daemon 稳定运行 ≥1min 视为健康、退避复位到 1s；连续秒退按 2s→5s→15s→30s 拉长重启间隔，避免配置损坏 / OOM / 二进制错误时刷屏与反复抢锁
 - **进程组清理**：cloudflared 自成独立进程组（`Setpgid`），孤儿清理对进程组发信号（`Kill(-pid)`），避免只杀主进程留下孙进程继续占隧道端口
