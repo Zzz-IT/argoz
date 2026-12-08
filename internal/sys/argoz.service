@@ -1,4 +1,4 @@
-# argoz:managed v1.6.0 sha256:5cc69dc1f5483737d705aa83fc5a06a05c97046f8d5092c94d6177b072353343
+# argoz:managed v1.6.2 sha256:5cc69dc1f5483737d705aa83fc5a06a05c97046f8d5092c94d6177b072353343
 [Unit]
 Description=argoz - Argo WebSocket relay
 After=network-online.target

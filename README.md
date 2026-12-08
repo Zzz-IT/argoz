@@ -26,7 +26,7 @@
 - **事务化升级**：下载超时、断点、备份、替换后验证、失败回滚；本体与 cloudflared 分开升级/重装
 - **自检与修复**：只读诊断 daemon/RPC/二进制/权限/依赖/内存/磁盘/端口，用户确认后执行有限安全修复
 - **低内存模式**：总内存 ≤96MB 自动采用较低并发、UDP 配额和 GC 限制，并做可用内存准入
-- **内置服务托管**：`argoz service install/status/uninstall/diff` 自动适配 systemd / OpenRC；升级后按模板指纹自动安全迁移（用户改过的不覆盖）
+- **内置服务托管**：`argoz service install/status/uninstall/diff` 自动适配 systemd / OpenRC；新版本首次启动时按模板指纹自动安全迁移（每版本一次，用户改过的不覆盖）
 - **自更新**：`argoz update` 下载、SHA256 校验、原子替换并重启服务；`--check` 只查版本
 - **Alpine 自愈**：daemon 启动时检查并尝试补齐 `ca-certificates` / `tzdata` / `gcompat`
 - **孤儿清理**：cloudflared 设置 `Pdeathsig`，daemon 启动时按节点端口/Token 精确清理遗留进程

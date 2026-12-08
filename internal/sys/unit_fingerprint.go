@@ -11,11 +11,15 @@ import (
 // 用于区分「官方安装的旧模板」与「用户自己改过的脚本」，只对前者做安全迁移。
 
 const (
-	managedPrefix          = "# argoz:managed "
-	managedTemplateVersion = "v1.6.0"
-	defaultTemplateBin     = "/usr/local/bin/argoz"
-	defaultTemplateDir     = "/usr/local/etc/argoz"
+	managedPrefix      = "# argoz:managed "
+	defaultTemplateBin = "/usr/local/bin/argoz"
+	defaultTemplateDir = "/usr/local/etc/argoz"
 )
+
+// ManagedTemplateVersion 是写进服务脚本头部的版本号，必须与二进制版本一致。
+// main 启动时用 config.Version（发布时由 ldflags 注入）覆盖它；默认值只用于
+// 本地开发与单测。
+var ManagedTemplateVersion = "v1.6.2"
 
 // unitTemplate 是一份官方服务脚本模板正文（不含指纹头）。
 type unitTemplate struct {
@@ -74,8 +78,8 @@ func historicalOpenRCV151Rendered(bin, dir string) string {
 // 新版本发布时在列表里追加一项即可；判定与迁移共用这一张表。
 func officialUnitTemplates() []unitTemplate {
 	return []unitTemplate{
-		{managedTemplateVersion, KindSystemd, templateBody(renderSystemdUnit(defaultTemplateBin, defaultTemplateDir))},
-		{managedTemplateVersion, KindOpenRC, templateBody(renderOpenRC(defaultTemplateBin, defaultTemplateDir))},
+		{ManagedTemplateVersion, KindSystemd, templateBody(renderSystemdUnit(defaultTemplateBin, defaultTemplateDir))},
+		{ManagedTemplateVersion, KindOpenRC, templateBody(renderOpenRC(defaultTemplateBin, defaultTemplateDir))},
 		{"v1.5.1", KindOpenRC, historicalOpenRCV151Rendered(defaultTemplateBin, defaultTemplateDir)},
 	}
 }
@@ -90,13 +94,31 @@ func isOfficialUnitBody(kind Kind, body string) bool {
 	return false
 }
 
-func isCurrentUnitBody(kind Kind, body string) bool {
-	for _, t := range officialUnitTemplates() {
-		if t.Kind == kind && t.Version == managedTemplateVersion && t.Body == body {
-			return true
+// parseManagedHeader 从已安装脚本里解析指纹头（版本 + 正文哈希）。
+func parseManagedHeader(raw string) (version, hash string, ok bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, managedPrefix) {
+			continue
 		}
+		for _, f := range strings.Fields(strings.TrimPrefix(line, managedPrefix)) {
+			if strings.HasPrefix(f, "sha256:") {
+				hash = strings.TrimPrefix(f, "sha256:")
+				continue
+			}
+			if version == "" {
+				version = f
+			}
+		}
+		return version, hash, true
 	}
-	return false
+	return "", "", false
+}
+
+// isCurrentUnitHeader 判定已安装脚本是否为当前版本的正确模板：
+// 头部版本等于当前二进制版本，且正文哈希与正文一致。
+func isCurrentUnitHeader(raw string) bool {
+	v, h, ok := parseManagedHeader(raw)
+	return ok && v == ManagedTemplateVersion && h == bodyHash(templateBody(raw))
 }
 
 // canonicalUnitBody 把已安装脚本里的二进制/数据目录还原成模板默认值，
@@ -168,7 +190,7 @@ func flagValue(fields []string, flag string) string {
 // stampUnit 给渲染后的正文加上指纹头（哈希覆盖正文本身）。
 // OpenRC 脚本的 shebang 必须留在第一行，指纹头插在它后面。
 func stampUnit(kind Kind, body string) string {
-	header := managedPrefix + managedTemplateVersion + " sha256:" + bodyHash(body)
+	header := managedPrefix + ManagedTemplateVersion + " sha256:" + bodyHash(body)
 	if kind == KindOpenRC && strings.HasPrefix(body, "#!") {
 		if i := strings.IndexByte(body, '\n'); i >= 0 {
 			return body[:i+1] + header + "\n" + body[i+1:]
