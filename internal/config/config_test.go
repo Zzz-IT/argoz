@@ -337,16 +337,19 @@ func TestFixupMigratesAutoUpdateDefaults(t *testing.T) {
 			old.Settings.AutoUpdateSelf, old.Settings.AutoUpdateCloudflared,
 			d.AutoUpdateSelf, d.AutoUpdateCloudflared)
 	}
-	if old.Version != 3 {
-		t.Fatalf("迁移后应为 v3，实际 %d", old.Version)
+	if old.Version != 4 {
+		t.Fatalf("迁移后应为 v4，实际 %d", old.Version)
 	}
 
-	// 已经是 v3 的配置不再改写，用户手动关闭必须保留。
+	// 已经是 v3 的配置只补探测开关默认值，用户手动关闭的自更新必须保留。
 	explicit := &Config{Version: 3}
 	explicit.Settings.AutoUpdateSelf = false
 	explicit.Settings.AutoUpdateCloudflared = false
 	explicit.fixup()
 	if explicit.Settings.AutoUpdateSelf || explicit.Settings.AutoUpdateCloudflared {
 		t.Fatal("v3 配置里用户关闭的自更新不应被迁移覆盖")
+	}
+	if !explicit.Settings.ProbeEnabled {
+		t.Fatal("v3 配置应补齐探测开关默认开启")
 	}
 }

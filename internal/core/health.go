@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
+	"runtime/pprof"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -319,9 +322,95 @@ func (e *Engine) repairListener(id string) {
 // ---------- L4：运行时自检 ----------
 
 type runtimeSample struct {
-	at  time.Time
+	at    time.Time
+	gor   int
+	fd    int
+	conns int
+}
+
+// L4 判据：用「窗口内地板（最小值）」相对进程基线抬升，并按活跃连接数扣除
+// 正常增长；只有连续多个窗口都抬升才算泄漏。现场症状是流量突发把窗口起点
+// 落在谷底，旧的「当前值 - 最早值」必然误判。
+const (
+	leakGorPerConn = 3  // 每条活跃连接大约带来的 goroutine 数
+	leakFDPerConn  = 2  // 每条活跃连接大约带来的 fd 数
+	leakSlack      = 32 // 固定余量，避免小基数下的噪声
+	// leakConfirmWindows 个连续窗口地板抬升 -> 告警 + 落 goroutine profile（不退出）。
+	leakConfirmWindows = 3
+	// leakExitWindows 个连续窗口仍持续抬升 -> 才把「退出进程」作为最后手段。
+	leakExitWindows = 6
+	leakProfileKeep = 5
+)
+
+// leakBaseline 记录进程启动以来归一化值（goroutine/fd 扣除连接开销）的最低点。
+type leakBaseline struct {
 	gor int
 	fd  int
+	ok  bool
+}
+
+func (b *leakBaseline) observe(s runtimeSample) {
+	g := s.gor - s.conns*leakGorPerConn
+	f := s.fd - s.conns*leakFDPerConn
+	if !b.ok || g < b.gor {
+		b.gor = g
+	}
+	if !b.ok || f < b.fd {
+		b.fd = f
+	}
+	b.ok = true
+}
+
+type leakVerdict struct {
+	gorRise   int
+	fdRise    int
+	escalated bool
+}
+
+// assessRuntimeLeak 用窗口内最小归一化值对比基线：真泄漏的地板会持续上移，
+// 突发流量会回落，因此不会触发。
+func assessRuntimeLeak(samples []runtimeSample, b leakBaseline) leakVerdict {
+	if !b.ok || len(samples) == 0 {
+		return leakVerdict{}
+	}
+	gorFloor := 0
+	fdFloor := 0
+	for i, s := range samples {
+		g := s.gor - s.conns*leakGorPerConn
+		f := s.fd - s.conns*leakFDPerConn
+		if i == 0 || g < gorFloor {
+			gorFloor = g
+		}
+		if i == 0 || f < fdFloor {
+			fdFloor = f
+		}
+	}
+	gv := gorFloor - b.gor
+	fv := fdFloor - b.fd
+	return leakVerdict{
+		gorRise:   gv,
+		fdRise:    fv,
+		escalated: gv >= leakThreshold+leakSlack || fv >= leakThreshold,
+	}
+}
+
+type leakAction int
+
+const (
+	leakNone leakAction = iota
+	leakAlert
+	leakExit
+)
+
+func leakActionFor(streak int) leakAction {
+	switch {
+	case streak <= 0:
+		return leakNone
+	case streak >= leakExitWindows:
+		return leakExit
+	default:
+		return leakAlert
+	}
 }
 
 // runtimeInterval 返回 L4 采样间隔；低内存时降低采样频率，减少自检本身的开销。
@@ -337,6 +426,10 @@ func (e *Engine) runtimeLoop(ctx context.Context) {
 	defer t.Stop()
 
 	var samples []runtimeSample
+	var base leakBaseline
+	streak := 0
+	profiled := false
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -344,7 +437,8 @@ func (e *Engine) runtimeLoop(ctx context.Context) {
 		case <-t.C:
 		}
 
-		s := runtimeSample{at: time.Now(), gor: runtime.NumGoroutine(), fd: countFDs()}
+		_, conns, _, _ := e.Totals()
+		s := runtimeSample{at: time.Now(), gor: runtime.NumGoroutine(), fd: countFDs(), conns: conns}
 
 		// OOM 事件驱动降级：cgroup oom_kill 计数增长时立即切换低内存策略并关闭 UDP 会话。
 		if actions := OOMDegrade(); len(actions) > 0 {
@@ -359,25 +453,81 @@ func (e *Engine) runtimeLoop(ctx context.Context) {
 			}
 		}
 		samples = append(kept, s)
+		base.observe(s)
 
-		LogInfo("自检: goroutine=%d fd=%d", s.gor, s.fd)
+		LogInfo("自检: goroutine=%d fd=%d conns=%d", s.gor, s.fd, s.conns)
 
-		if len(samples) < 2 {
+		// 窗口内至少 3 个样本才有判定意义（5 分钟 × 3 = 15 分钟）。
+		if len(samples) < 3 {
 			continue
 		}
-		first := samples[0]
-		dg := s.gor - first.gor
-		df := s.fd - first.fd
-		if dg >= leakThreshold || df >= leakThreshold {
-			LogErr("检测到资源泄漏迹象（%s 内 goroutine %+d / fd %+d），触发自愈", runtimeWindow, dg, df)
+		v := assessRuntimeLeak(samples, base)
+		if !v.escalated {
+			streak, profiled = 0, false
+			continue
+		}
+		streak++
+		if !profiled {
+			// 先落证据再谈动作：profile 是判断「真泄漏 / 突发」的关键材料。
+			profiled = true
+			path := e.writeLeakProfile()
+			LogWarn("检测到 L4 地板抬升（goroutine 地板 +%d / fd 地板 +%d，连续 %d/%d 个窗口），已落 goroutine profile: %s；不退出进程",
+				v.gorRise, v.fdRise, streak, leakExitWindows, path)
+		}
+		switch leakActionFor(streak) {
+		case leakAlert:
+			continue
+		case leakExit:
+			LogErr("资源泄漏持续 %d 个窗口（goroutine 地板 +%d / fd 地板 +%d），作为最后手段触发自愈", streak, v.gorRise, v.fdRise)
 			if e.daemon {
 				LogErr("守护模式：请求主进程优雅退出，交由 systemd/OpenRC 拉起")
 				// 不能在这里 os.Exit：会跳过 main 的 defer，留下 lock/socket/心跳。
-				e.ReportFatal(fmt.Errorf("资源泄漏：goroutine %+d / fd %+d（%s）", dg, df, runtimeWindow))
+				e.ReportFatal(fmt.Errorf("资源泄漏：goroutine 地板 +%d / fd 地板 +%d（连续 %d 个窗口）", v.gorRise, v.fdRise, streak))
 				return
 			}
-			samples = nil
+			// 非守护模式没有外部拉起者，退出只会让节点消失；继续观察并周期告警。
+			streak = leakConfirmWindows
 		}
+	}
+}
+
+// writeLeakProfile 把当前 goroutine 栈写到数据目录并只保留最近几份。
+func (e *Engine) writeLeakProfile() string {
+	dir := e.dataDir
+	if dir == "" {
+		return ""
+	}
+	path := filepath.Join(dir, "goroutine-"+time.Now().Format("20060102-150405")+".pprof")
+	f, err := os.Create(path)
+	if err != nil {
+		LogWarn("写 goroutine profile 失败: %v", err)
+		return ""
+	}
+	defer f.Close()
+	// debug=1 输出可读的调用栈文本，便于现场直接 grep。
+	if err := pprof.Lookup("goroutine").WriteTo(f, 1); err != nil {
+		LogWarn("写 goroutine profile 失败: %v", err)
+		return ""
+	}
+	pruneLeakProfiles(dir, leakProfileKeep)
+	return path
+}
+
+func pruneLeakProfiles(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, en := range entries {
+		if !en.IsDir() && strings.HasPrefix(en.Name(), "goroutine-") && strings.HasSuffix(en.Name(), ".pprof") {
+			names = append(names, en.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > keep {
+		_ = os.Remove(filepath.Join(dir, names[0]))
+		names = names[1:]
 	}
 }
 

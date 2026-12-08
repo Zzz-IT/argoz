@@ -3,6 +3,8 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,12 +36,19 @@ const (
 
 	// 退避期间的轻量可达性探测：只有间隔足够长才值得探测，
 	// 单次 3 秒 TCP dial，避免 down/degraded 节点只能干等定时器。
-	retryProbeMinDelay = 30 * time.Second
-	retryProbeTimeout  = 3 * time.Second
+	retryProbeTimeout = 3 * time.Second
 	// probeWakeCooldown 限制「探测提前唤醒」的频率：隧道本身持续故障而公网
 	// 一直可达时，没有冷却就会把 10 分钟退避退化成十几秒一次的循环。
 	probeWakeCooldown = 5 * time.Minute
+	// probeDisableAfter 次连续探测失败（约 1.5 分钟 × 20 ≈ 5 分钟）后停用
+	// 提前唤醒，只保留定时器，避免无意义 dial 长跑。
+	probeDisableAfter = 20
+	// defaultProbeTarget 是隧道类型无法给出更精确目标时的兜底。
+	defaultProbeTarget = "1.1.1.1:443"
 )
+
+// retryProbeMinDelay 是启用探测的最小退避间隔；测试可缩短。
+var retryProbeMinDelay = 30 * time.Second
 
 // backoffPolicy 分层重试：快退避 -> 分钟级 -> 低频重试
 type backoffPolicy struct {
@@ -231,8 +240,10 @@ type Tunnel struct {
 	lastErr   string
 	nextRetry time.Time
 	restarts  int
-	// lastEarlyWake 只在 run goroutine 里读写，用于探测提前唤醒的冷却。
+	// 以下几个字段只在 run goroutine 里读写：探测提前唤醒的冷却与停探计数。
 	lastEarlyWake time.Time
+	probeFails    int
+	probeDisabled bool
 
 	wg sync.WaitGroup
 }
@@ -324,6 +335,11 @@ func (t *Tunnel) run(ctx context.Context) {
 			return
 		}
 
+		if ranFor >= stableRun {
+			// 稳定运行后重新允许探测提前唤醒。
+			t.probeFails, t.probeDisabled = 0, false
+		}
+
 		var delay time.Duration
 		var note string
 		delay, st, note = planRetry(p, st, kind, msg, ranFor)
@@ -396,15 +412,69 @@ func planRetry(p backoffPolicy, st retryState, kind tunnelFailureKind, msg strin
 	return delay, st, note
 }
 
-// retryProbe 低成本可达性探测：只判断「网络是否已经能出去」，
-// 用于在长退避期间提前唤醒。默认对 Cloudflare 1.1.1.1:443 做一次 TCP dial。
-var retryProbe = func(ctx context.Context) error {
+// retryProbe 低成本可达性探测：只判断「目标是否已经能连上」，
+// 用于在长退避期间提前唤醒。
+var retryProbe = func(ctx context.Context, target string) error {
 	d := net.Dialer{Timeout: retryProbeTimeout}
-	conn, err := d.DialContext(ctx, "tcp", "1.1.1.1:443")
+	conn, err := d.DialContext(ctx, "tcp", target)
 	if err != nil {
 		return err
 	}
 	return conn.Close()
+}
+
+// probeTarget 选探测目标：临时隧道探自身域名，固定隧道探
+// <tunnelID>.cfargotunnel.com:7844，都拿不到才回退 1.1.1.1:443。
+// 返回 ok=false 表示用户关闭了探测。
+func (t *Tunnel) probeTarget() (string, bool) {
+	settings := t.eng.Settings()
+	if !settings.ProbeEnabled {
+		return "", false
+	}
+	if override := strings.TrimSpace(settings.ProbeTarget); override != "" {
+		return override, true
+	}
+	node, ok := t.eng.Node(t.id)
+	if !ok {
+		return defaultProbeTarget, true
+	}
+	switch node.Tunnel.Mode {
+	case "temp":
+		if d := strings.TrimSpace(node.Tunnel.Domain); d != "" {
+			return net.JoinHostPort(d, "443"), true
+		}
+	case "fixed":
+		if id := tunnelIDFromToken(node.Tunnel.Token); id != "" {
+			return id + ".cfargotunnel.com:7844", true
+		}
+	}
+	return defaultProbeTarget, true
+}
+
+// tunnelIDFromToken 从 Cloudflare Tunnel Token 里解出 tunnel ID。
+// Token 是 base64(JSON)（常见字段 a/t/s）；解析失败只返回空，绝不记录 Token。
+func tunnelIDFromToken(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	var raw []byte
+	var err error
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if raw, err = enc.DecodeString(token); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		T string `json:"t"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.T)
 }
 
 // retryProbeEvery 是长退避期间的探测间隔；测试可缩短。
@@ -417,7 +487,8 @@ func (t *Tunnel) waitRetry(ctx context.Context, delay time.Duration) bool {
 	if delay <= 0 {
 		return ctx.Err() != nil
 	}
-	if delay < retryProbeMinDelay || time.Since(t.lastEarlyWake) < probeWakeCooldown {
+	target, probeOK := t.probeTarget()
+	if !probeOK || t.probeDisabled || delay < retryProbeMinDelay || time.Since(t.lastEarlyWake) < probeWakeCooldown {
 		select {
 		case <-ctx.Done():
 			return true
@@ -439,14 +510,23 @@ func (t *Tunnel) waitRetry(ctx context.Context, delay time.Duration) bool {
 		case <-timer.C:
 			return false
 		case <-tick.C:
+			if t.probeDisabled {
+				continue
+			}
 			pctx, cancel := context.WithTimeout(ctx, retryProbeTimeout)
-			err := retryProbe(pctx)
+			err := retryProbe(pctx, target)
 			cancel()
 			if err == nil {
+				t.probeFails = 0
 				t.lastEarlyWake = time.Now()
-				LogInfo("节点 [%s] 退避期间探测到网络已可达，提前重试（原计划 %s 后，已等 %s）",
-					t.name(), roundDelay(delay), roundDelay(time.Since(started)))
+				LogInfo("节点 [%s] 退避期间探测到 %s 已可达，提前重试（原计划 %s 后，已等 %s）",
+					t.name(), target, roundDelay(delay), roundDelay(time.Since(started)))
 				return false
+			}
+			t.probeFails++
+			if t.probeFails >= probeDisableAfter {
+				t.probeDisabled = true
+				LogDebug("节点 [%s] 连续 %d 次探测 %s 失败，停用提前唤醒，仅按定时器重试", t.name(), t.probeFails, target)
 			}
 		}
 	}

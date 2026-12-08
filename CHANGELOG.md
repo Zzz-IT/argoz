@@ -2,6 +2,30 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.6.0] - 2026-12-09
+
+### 修复
+
+- **L4 资源自检误杀 daemon（现场 17 次自愈退出）**：旧判据是「当前值 - 窗口最早值 ≥200」，流量突发让窗口起点落在谷底时必然误判。现在改为：
+  - 用**窗口内最小值**（地板）对比进程启动以来的最低基线，突发会回落、不会触发；
+  - 判定前按活跃连接数扣除正常增长（goroutine ≈ 3/连接、fd ≈ 2/连接 + 固定余量）；
+  - 需要**连续 3 个窗口（约 15 分钟）**地板持续抬升才告警，告警时先落 `goroutine-<时间>.pprof` 到数据目录（保留最近 5 份），**不退出进程**；
+  - 只有连续 6 个窗口仍持续抬升才把「优雅退出交 systemd/OpenRC」作为最后手段，退出前同样已落 profile；非守护模式永不因此退出。
+
+### 新增
+
+- **服务脚本按指纹安全自动迁移**：`argoz.service` / `argoz.openrc` 模板头部写入 `# argoz:managed <version> sha256:<hex-of-body>`；二进制内嵌「当前 + 最近几版」官方模板哈希表（`officialUnitTemplates`，新版本只追加一项）。`argoz update`（含后台自更新）替换二进制成功后，用**新二进制**执行 `argoz service migrate-units`：
+  - 已安装脚本命中任一官方历史模板 → 重写为新模板（保留原安装路径；systemd 补 `daemon-reload`，OpenRC 保留运行级别），提示重启生效。
+  - 未命中（用户改过）→ 不改动文件，写 `<unit>.new` 提示比对。
+  - 事务性：改写前备份 `<数据目录>/unit.bak`，改写后用 `systemctl is-active` / `rc-service argoz status` 校验，失败立即回滚并告警；仅 root 且存在已安装脚本时才尝试。
+  - 新增 `argoz service diff`：并排显示已安装脚本与当前模板差异。
+- **退避探测目标改为隧道自身边缘**：临时隧道探 `<domain>:443`，固定隧道从 Token 解出 tunnelID 后探 `<tunnelID>.cfargotunnel.com:7844`，都拿不到才回退 `1.1.1.1:443`；连续 20 次探测失败（约 5 分钟）自动停探，只保留定时器并写一条 debug。设置页新增「13 退避探测」「14 探测目标」（`probe_enabled` / `probe_target`）。
+- **crontab 兜底改为确认后写入**：有 tty 时先列出两行并要求确认；无 tty 只打印不写。写入前把整份 root crontab 备份到 `<数据目录>/crontab.bak.<时间戳>`（保留最近 5 份），并记录安装后内容；卸载时当前 crontab 与安装后一致则整体还原（安装前没有 crontab 则整体删除），否则只删除本程序的两行标记。
+
+### 变更
+
+- 配置升到 v4：老配置补齐 `probe_enabled=true` 默认值。
+
 ## [1.5.2] - 2026-12-09
 
 ### 修复

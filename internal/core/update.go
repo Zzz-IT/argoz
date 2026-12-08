@@ -501,7 +501,38 @@ func applySelfUpdate(ctx context.Context, mgr *artifact.Manager, dataDir string,
 		return info, UpdateResult{}, err
 	}
 	res := UpdateResult{Replaced: true, Path: exe, Hint: fmt.Sprintf("已安装 %s；缓存 %s", version, st.CachePath)}
+	if lines := migrateUnitsWithBinary(exe, dataDir); len(lines) > 0 {
+		res.Hint += "；服务脚本：" + strings.Join(lines, "；")
+	}
 	return info, res, nil
+}
+
+// migrateUnitsWithBinary 用刚替换的新二进制执行服务脚本迁移：模板指纹表内嵌在
+// 新版本里，旧进程无法代表新版本做迁移。迁移失败只告警，不影响更新结果。
+// 只在更新成功后调用，daemon 每次启动不执行。
+func migrateUnitsWithBinary(exe, dataDir string) []string {
+	if strings.TrimSpace(exe) == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-dir", dataDir, "service", "migrate-units")
+	out, err := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	var lines []string
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if err != nil {
+		LogWarn("服务脚本迁移未完成: %v（%s）", err, text)
+		return lines
+	}
+	for _, l := range lines {
+		LogInfo("服务脚本迁移: %s", l)
+	}
+	return lines
 }
 
 func mustSelfAsset() string {

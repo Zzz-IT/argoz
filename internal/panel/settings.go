@@ -161,6 +161,21 @@ func showSettings(e rpc.API) {
 			}
 			s.AutoUpdateCloudflared = !s.AutoUpdateCloudflared
 			saveSettings(e, s)
+		case "13":
+			s.ProbeEnabled = !s.ProbeEnabled
+			saveSettings(e, s)
+		case "14":
+			v := strings.TrimSpace(ReadLine("  探测目标 host:port（留空=自动按隧道类型选择）: "))
+			if v == "auto" || v == "自动" {
+				v = ""
+			}
+			if v != "" && !strings.Contains(v, ":") {
+				LogErr("格式应为 host:port，如 probe.example.com:443")
+				Pause("")
+				continue
+			}
+			s.ProbeTarget = v
+			saveSettings(e, s)
 		case "0", "":
 			return
 		}

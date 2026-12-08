@@ -174,14 +174,20 @@ func TestEnsureSupervisorSpawnsWhenMissing(t *testing.T) {
 
 func TestInstallFallbackTriggerUsesCron(t *testing.T) {
 	oldLook, oldRead, oldWrite := lookPathFn, crontabReadFn, crontabWriteFn
-	t.Cleanup(func() { lookPathFn, crontabReadFn, crontabWriteFn = oldLook, oldRead, oldWrite })
+	oldTTY, oldConfirm := stdinIsTTY, confirmFn
+	t.Cleanup(func() {
+		lookPathFn, crontabReadFn, crontabWriteFn = oldLook, oldRead, oldWrite
+		stdinIsTTY, confirmFn = oldTTY, oldConfirm
+	})
+	stdinIsTTY = func() bool { return true }
+	confirmFn = func(string) (bool, error) { return true, nil }
 
 	lookPathFn = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	crontabReadFn = func() (string, error) { return "0 3 * * * /usr/bin/backup.sh\n", nil }
 	var written string
 	crontabWriteFn = func(s string) error { written = s; return nil }
 
-	kind, err := installFallbackTrigger("/opt/argoz", "/srv/argoz")
+	kind, err := installFallbackTrigger("/opt/argoz", t.TempDir())
 	if err != nil {
 		t.Fatalf("安装失败: %v", err)
 	}

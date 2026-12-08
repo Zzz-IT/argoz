@@ -26,7 +26,7 @@
 - **事务化升级**：下载超时、断点、备份、替换后验证、失败回滚；本体与 cloudflared 分开升级/重装
 - **自检与修复**：只读诊断 daemon/RPC/二进制/权限/依赖/内存/磁盘/端口，用户确认后执行有限安全修复
 - **低内存模式**：总内存 ≤96MB 自动采用较低并发、UDP 配额和 GC 限制，并做可用内存准入
-- **内置服务托管**：`argoz service install/status/uninstall` 自动适配 systemd / OpenRC
+- **内置服务托管**：`argoz service install/status/uninstall/diff` 自动适配 systemd / OpenRC；升级后按模板指纹自动安全迁移（用户改过的不覆盖）
 - **自更新**：`argoz update` 下载、SHA256 校验、原子替换并重启服务；`--check` 只查版本
 - **Alpine 自愈**：daemon 启动时检查并尝试补齐 `ca-certificates` / `tzdata` / `gcompat`
 - **孤儿清理**：cloudflared 设置 `Pdeathsig`，daemon 启动时按节点端口/Token 精确清理遗留进程
@@ -64,7 +64,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/Zzz-IT/argoz/main/install.sh)
 | Alpine 3.x（musl） | OpenRC `supervise-daemon` |
 | Debian 10+ / Ubuntu 18.04+ | systemd |
 | CentOS / RHEL / Rocky 8+ | systemd |
-| 无 systemd / OpenRC | 手动 nohup 或 crontab @reboot |
+| 无 systemd / OpenRC | 自动安装 crontab / rc.local 兜底（`argoz supervise --ensure`） |
 
 二进制以 `CGO_ENABLED=0` 静态编译；构建需 **Go 1.27+**，无任何第三方依赖。
 
@@ -160,6 +160,7 @@ argoz              # 面板（自动连接/拉起后台 daemon）
 argoz -d           # daemon（systemd / OpenRC 托管）
 argoz --supervise  # 自守护（容器无 init）
 argoz service install    # 安装并启动 systemd/OpenRC 服务
+argoz service diff       # 对比已安装服务脚本与当前内置模板
 argoz service status     # 查看服务状态
 argoz service uninstall  # 只移除服务，保留二进制与数据
 argoz update --check   # 检查新版本
@@ -227,12 +228,13 @@ L0 连接级    30s WS ping + 5m 空闲超时         → 断单条会话
 L1 监听级    15s 本地探针，连续 3 次失败         → 重建 listener（端口可漂移）
 L2 进程级    cloudflared 退出                   → 2s/4s/8s → 3min×20 → 10min 分层重试
 L3 端到端    60s(有流量) / 3min(空闲) HTTPS 探针 → 连续 2 次失败重启隧道
-L4 进程自愈  5min 采样 goroutine/fd             → 泄漏则退出交 systemd/OpenRC 拉起
+L4 进程自愈  5min 采样 goroutine/fd（扣连接开销）→ 地板连续 3 窗口抬升告警+profile；6 窗口才退出
 L5 外部守护  systemd Restart=always / OpenRC supervise-daemon
 ```
 
 - **永久性错误**（1033 / tunnel not found / Token 无效）第 2 次起直接转最长档（10 分钟）重试
 - **疑似二进制错误可重试**：stderr 里的 permission/segfault 文本不再永久停试，连续 5 次后转 20 分钟低频重试
+- **退避期轻量探测**：长退避时探隧道自身边缘（临时 `<domain>:443` / 固定 `<tunnelID>.cfargotunnel.com:7844`），恢复立即重试；连续 20 次失败自动停探，只保留定时器
 - **每小时全量巡检**：所有节点重跑 L1 + L3，纠正状态机漂移
 - **崩溃退避**：daemon 稳定运行 ≥1min 视为健康、退避复位到 1s；连续秒退按 2s→5s→15s→30s 拉长重启间隔，避免配置损坏 / OOM / 二进制错误时刷屏与反复抢锁
 - **进程组清理**：cloudflared 自成独立进程组（`Setpgid`），孤儿清理对进程组发信号（`Kill(-pid)`），避免只杀主进程留下孙进程继续占隧道端口
