@@ -9,11 +9,13 @@ pidfile="/run/argoz.pid"
 output_log="/var/log/argoz.log"
 error_log="/var/log/argoz.log"
 
-export GOMEMLIMIT=96MiB
-export GOGC=50
+# 不导出 GOMEMLIMIT/GOGC：argoZ 启动时由 ConfigureMemory 按 cgroup 有效上限
+# 推导（64MB 容器不会被固定成 96MiB）。init 系统只负责拉起进程。
 
 depend() {
-    need net
+    # 用软依赖：精简 LXC 里经常没有 net 服务的提供者，
+    # 硬依赖 need net 会让 rc-service argoz start 直接失败。
+    use net
     after firewall
     use dns
 }

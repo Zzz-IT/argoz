@@ -134,11 +134,12 @@ func ServiceInstall(opts ServiceOptions) error {
 			return fmt.Errorf("写入 %s 失败: %w", path, err)
 		}
 		if err := RunServiceCommand("rc-update", "add", "argoz", "default"); err != nil {
-			return err
+			return fmt.Errorf("OpenRC 服务脚本已写入 %s，但 rc-update add 失败: %w\n"+
+				"建议: 确认 /etc/runlevels/default 存在且可写，或手动执行 rc-update add argoz default", path, err)
 		}
 		if !opts.NoStart {
 			if err := RunServiceCommand("rc-service", "argoz", "restart"); err != nil {
-				return err
+				return openrcStartFailure(err)
 			}
 		}
 		fmt.Printf("已安装 OpenRC 服务: %s\n", path)
@@ -146,11 +147,61 @@ func ServiceInstall(opts ServiceOptions) error {
 		return nil
 
 	default:
-		return errors.New("未检测到 systemd 或 OpenRC，请使用 nohup / supervisor 手动托管")
+		return installNoInitFallback(bin, dir, opts.NoStart)
 	}
 }
 
-func ServiceStatus() error {
+// openrcStartFailure 在 rc-service restart 失败时把 status 与常见原因带进错误，
+// 让用户能区分「net 依赖缺失」「端口占用」「数据目录不可写」等情况。
+func openrcStartFailure(cause error) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "OpenRC 服务已注册，但 rc-service argoz restart 失败: %v", cause)
+	if out, err := exec.Command("rc-service", "argoz", "status").CombinedOutput(); len(strings.TrimSpace(string(out))) > 0 {
+		fmt.Fprintf(&b, "\nrc-service argoz status: %s", strings.TrimSpace(string(out)))
+		_ = err
+	} else {
+		b.WriteString("\nrc-service argoz status: （无输出）")
+	}
+	b.WriteString("\n常见原因: init 依赖缺失（精简 LXC 里 net 服务可能没有提供者）、数据目录不可写、监听端口被占用、cloudflared 无法执行。")
+	b.WriteString("\n建议: 1) 前台试跑 argoz -d -dir <数据目录> 查看真实报错；2) rc-service argoz status 确认退出原因；" +
+		"3) 检查 /etc/init.d/argoz 的 command 路径是否可执行。")
+	return errors.New(b.String())
+}
+
+// installNoInitFallback 在无 systemd/OpenRC 的容器里安装「自守护兜底」：
+// cron 优先，其次 /etc/rc.local；都没有时明确报错并打印可复制的手工方案。
+func installNoInitFallback(bin, dir string, noStart bool) error {
+	trigger, err := installFallbackTrigger(bin, dir)
+	if err != nil {
+		return err
+	}
+	if trigger == "" {
+		printManualFallback(bin, dir)
+		return errNoFallback
+	}
+	fmt.Printf("未检测到 systemd/OpenRC，已安装无 init 自守护兜底: %s\n", trigger)
+	if !noStart {
+		if err := EnsureSupervisor(dir); err != nil {
+			return err
+		}
+	}
+	ReportShortcut(bin)
+	return nil
+}
+
+func printManualFallback(bin, dir string) {
+	fmt.Println("未检测到可用的持久化触发方式（cron / /etc/rc.local），未安装任何兜底。")
+	fmt.Println("请手动二选一，然后执行一次启动命令：")
+	fmt.Println("  1) root crontab（crontab -e）追加：")
+	for _, l := range cronLines(bin, dir) {
+		fmt.Printf("     %s\n", l)
+	}
+	fmt.Println("  2) 或写入 /etc/rc.local（放在 exit 0 之前）：")
+	fmt.Printf("     %s\n", rcLine(bin, dir))
+	fmt.Printf("启动一次: %s\n", ensureCommand(bin, dir))
+}
+
+func ServiceStatus(dir string) error {
 	switch DetectServiceKind() {
 	case KindSystemd:
 		if _, err := os.Stat("/etc/systemd/system/argoz.service"); err != nil {
@@ -163,6 +214,7 @@ func ServiceStatus() error {
 			status = "unknown"
 		}
 		fmt.Printf("systemd: %s\n", status)
+		printFallbackStatusIfAny(dir)
 		if err != nil {
 			return nil
 		}
@@ -171,6 +223,7 @@ func ServiceStatus() error {
 	case KindOpenRC:
 		if _, err := os.Stat("/etc/init.d/argoz"); err != nil {
 			fmt.Println("OpenRC 服务未安装")
+			printFallbackStatusIfAny(dir)
 			return nil
 		}
 		out, err := exec.Command("rc-service", "argoz", "status").CombinedOutput()
@@ -179,13 +232,30 @@ func ServiceStatus() error {
 			status = "unknown"
 		}
 		fmt.Printf("OpenRC: %s\n", status)
+		printFallbackStatusIfAny(dir)
 		if err != nil {
 			return nil
 		}
 		return nil
 
 	default:
-		return errors.New("当前系统未检测到 systemd/OpenRC")
+		for _, line := range FallbackStatus(dir) {
+			fmt.Println(line)
+		}
+		return nil
+	}
+}
+
+// printFallbackStatusIfAny 在 systemd/OpenRC 环境里只在确实装了兜底时才报告，
+// 避免误导用户以为还有第二套守护。
+func printFallbackStatusIfAny(dir string) {
+	if !fallbackInstalled() {
+		return
+	}
+	for _, line := range FallbackStatus(dir) {
+		if strings.HasPrefix(line, "自守护兜底") {
+			fmt.Println(line)
+		}
 	}
 }
 
@@ -197,11 +267,13 @@ func ServiceUninstall() error {
 		return errors.New("卸载服务需要 root 权限")
 	}
 	var lines []string
-	RemoveService(func(f string, a ...any) {
+	logf := func(f string, a ...any) {
 		lines = append(lines, fmt.Sprintf(f, a...))
-	})
+	}
+	RemoveService(logf)
+	RemoveFallbacks(logf)
 	if len(lines) == 0 {
-		fmt.Println("没有发现已安装的 systemd/OpenRC 服务")
+		fmt.Println("没有发现已安装的 systemd/OpenRC 服务或自守护兜底")
 		return nil
 	}
 	for _, line := range lines {
@@ -253,9 +325,25 @@ func RunServiceCommandLine(args []string, defaultDir string) error {
 		return ServiceInstall(ServiceOptions{Binary: b, DataDir: *dir, NoStart: *noStart})
 
 	case "status":
-		return ServiceStatus()
+		fs := flag.NewFlagSet("service status", flag.ContinueOnError)
+		dir := fs.String("dir", defaultDir, "数据目录")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		return ServiceStatus(*dir)
 
 	case "uninstall":
+		fs := flag.NewFlagSet("service uninstall", flag.ContinueOnError)
+		_ = fs.String("dir", defaultDir, "数据目录")
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
 		return ServiceUninstall()
 
 	default:

@@ -2,6 +2,26 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.5.2] - 2026-12-09
+
+### 修复
+
+- **stderr 文本误判导致节点永久停试（LXC 主因）**：`classifyFailureText` 不再把 cloudflared 输出里的 `permission denied` / `operation not permitted` / `segmentation fault` 等文本判为 `tunnelFailureBinaryFatal`。这些文本在非特权 LXC 里常来自瞬时的 EPERM/EACCES，现在归为可重试的 `tunnelFailureBinarySuspect`：先按原阶梯退避，连续 5 次后转入 20 分钟低频重试，**永不彻底停止**，日志明确写出降级原因。只有 `os/exec` 真的无法执行（`cmd.Start` 的 ENOEXEC/EACCES/ENOENT，或 `artifact.IsFatalBinaryError` 判定的文件损坏）才保留永久停试。artifact 下载校验语义不变。
+- **长退避期间没有提前唤醒**：L3 端到端探针只在 `state=="up"` 时运行，down/degraded 节点网络恢复后最长仍要等满一个退避周期。`waitRetry` 在 ≥30s 的退避里每 15s 做一次 3s TCP dial（`1.1.1.1:443`，低成本可达性检查），探测到恢复立即重试，日志与面板能看到原计划时间与实际等待。
+- **`isHardFail` 过宽**：移除 `unauthorized`、`failed to unmarshal` 等宽泛子串，只保留 `1033` / `tunnel not found` / `no such tunnel` / `invalid tunnel secret` / `invalid token` 这些明确的隧道级错误，避免边缘瞬时错误直接跳到最长档。
+- **Pdeathsig 误杀 cloudflared**：`Pdeathsig` 实际按「创建子进程的 OS 线程」投递，Go 运行时回收 M 会提前触发。`Tunnel.runOnce` 与 `runSupervisor` 现在用 `runtime.LockOSThread` 把子进程生命周期固定在当前线程（保留孤儿保护，代价是每条活跃隧道一个 OS 线程）。
+
+### 新增
+
+- **无 init 自守护兜底**：`argoz service install` 在既无 systemd 也无 OpenRC 时不再报错退出，改为安装持久化触发（root crontab 的 `@reboot` + 每分钟两条带唯一标记 `argoz-supervise-ensure` 的记录，其次 `/etc/rc.local`）；两者都没有时打印可直接复制的手工方案并明确失败，不假装成功。
+- **`argoz supervise --ensure`**（隐藏子命令）：幂等——supervisor 锁存活则立即退出 0，否则脱离终端（`Setsid`）拉起 `-supervise`，日志落到数据目录 `supervisor.log`。
+- **`service status` 新增兜底与进程信息**：报告无 init 兜底是否在位（crontab / rc.local / 未安装）、supervisor 与 daemon 的 pid；`service uninstall` 会移除 crontab 标记行与 rc.local 兜底行。
+
+### 优化
+
+- **OpenRC 模板适配精简 LXC**：`depend()` 的 `need net` 改为软依赖 `use net`，容器里没有 `net` 服务提供者时 `rc-service argoz start` 仍能成功；移除硬编码的 `GOMEMLIMIT=96MiB` / `GOGC=50`，改由程序内 `ConfigureMemory` 按 cgroup 有效上限推导（64MB 容器不再被固定成 96MiB）。
+- **OpenRC 启动失败可诊断**：`rc-service argoz restart` 失败时，错误信息带上 `rc-service argoz status` 输出、常见原因（net 依赖缺失 / 数据目录不可写 / 端口占用 / 二进制不可执行）与可执行的修复建议；`rc-update add` 失败也单独说明。
+
 ## [1.5.1] - 2026-11-15
 
 ### 新增

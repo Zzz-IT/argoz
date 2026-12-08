@@ -1,18 +1,27 @@
 package main
 
 import (
-	"argoz/internal/core"
+	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
+
+	"argoz/internal/core"
+	"argoz/internal/sys"
 )
 
 // runSupervisor 父进程守护：拉起 argoz -d，退出后自动重启（容器没有 init 时用）
 func runSupervisor(dir string) error {
+	// daemon 子进程带 Pdeathsig（见 core.ChildDeathAttr）：信号按「创建子进程的
+	// OS 线程」投递，必须把整个看护循环固定在同一线程，避免 M 被回收时误杀 daemon。
+	runtime.LockOSThread()
+
 	lock, err := core.AcquireLock(dir, "argoz-supervisor.lock")
 	if err != nil {
 		return err
@@ -113,4 +122,21 @@ func runSupervisor(dir string) error {
 			backoff *= 2
 		}
 	}
+}
+
+// runSuperviseCommand 处理 `argoz supervise --ensure`：由 cron / rc.local 反复调用，
+// 幂等地保证后台 supervisor 在跑。已在运行则立即退出 0。
+func runSuperviseCommand(args []string, dir string) error {
+	fs := flag.NewFlagSet("supervise", flag.ContinueOnError)
+	ensure := fs.Bool("ensure", false, "幂等拉起后台 supervisor（已在运行则立即退出）")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if !*ensure {
+		return errors.New("用法: argoz supervise --ensure")
+	}
+	return sys.EnsureSupervisor(dir)
 }
