@@ -39,7 +39,10 @@ var (
 	oomConnCap         atomic.Int64 // >0 时覆盖连接预算上限（OOM 降级）
 	lastOOMKills       atomic.Int64 // daemon 运行期上次观测到的 cgroup oom_kill 累计
 	lowMemPinned       atomic.Bool  // 用户显式 memory_mode=low：不自动退出
+	normalPinned       atomic.Bool  // 用户显式 memory_mode=normal：任何路径都不得进入低内存
 	oomDegraded        atomic.Bool  // 运行期 OOM 降级中（区别于配置/自动低内存）
+	memoryModeCfg      atomic.Value // 配置里的 memory_mode（normalized string）
+	memoryEvent        atomic.Value // 最近一次降级/恢复事件 memEvent
 	lowMemStreak       atomic.Int64 // 连续「可用内存高于退出阈值」的采样次数
 	normalSettings     atomic.Value // 降级前用户原本的 Settings，恢复时还原
 
@@ -58,7 +61,10 @@ func ConfigureMemory(s Settings) Settings {
 
 	// 保存用户原始设置：从降级恢复时用它还原连接预算与 UDP 能力。
 	normalSettings.Store(s)
-	lowMemPinned.Store(strings.EqualFold(strings.TrimSpace(s.MemoryMode), MemoryModeLow))
+	mode := strings.ToLower(strings.TrimSpace(s.MemoryMode))
+	memoryModeCfg.Store(mode)
+	lowMemPinned.Store(mode == MemoryModeLow)
+	normalPinned.Store(mode == "normal")
 	oomDegraded.Store(false)
 	lowMemStreak.Store(0)
 
@@ -266,7 +272,7 @@ func runOOMDegradeHook() (msg string) {
 }
 
 // OOMDegrade 检测 cgroup oom_kill 累计增长并执行一次自适应降级。
-// 动作：切换到低内存策略、把连接预算上限降到 8、关闭全部 UDP 会话、写一条 LogWarn。
+// 按配置模式决定动作（normal 只清理不改准入；auto/low 才进入低内存基线）。
 // 幂等：同一个 oom 计数只触发一次；首次调用或 ConfigureMemory 会先建立基线。
 // 供 health 循环/手工 oom-recover 调用，返回可读动作列表（无新事件时返回 nil）。
 func OOMDegrade() []string {
@@ -292,6 +298,25 @@ func OOMDegrade() []string {
 	lastOOMKills.Store(kills)
 	oomMu.Unlock()
 
+	return applyOOMDegrade(last, kills)
+}
+
+// applyOOMDegrade 按配置模式执行 OOM 事件的动作：
+//   - memory_mode=normal：绝不进入低内存基线、不降低连接准入，只做不改变
+//     准入的清理（关闭 UDP 会话），这也是「配置 normal 却被降级」缺陷的修复点；
+//   - auto / low：进入低内存基线并把连接上限降到 8，auto 模式后续可自动恢复。
+func applyOOMDegrade(last, kills int64) []string {
+	if normalPinned.Load() {
+		noteMemoryEvent(fmt.Sprintf("oom_kill %d→%d：memory_mode=normal，保持连接准入不变", last, kills))
+		actions := []string{
+			fmt.Sprintf("检测到 cgroup OOM 事件（oom_kill %d -> %d）", last, kills),
+			"memory_mode=normal：不进入低内存基线、不降低连接准入",
+			"已关闭全部 UDP 会话",
+		}
+		actions = append(actions, runOOMDegradeHook())
+		LogWarn("OOM 事件（配置 normal，保持准入）：%s", strings.Join(actions, "；"))
+		return actions
+	}
 	actions := []string{
 		fmt.Sprintf("检测到 cgroup OOM 事件（oom_kill %d -> %d）", last, kills),
 		"已切换到低内存运行策略",
@@ -301,8 +326,37 @@ func OOMDegrade() []string {
 	oomDegraded.Store(true)
 	oomConnCap.Store(int64(oomDegradeMaxConns))
 	actions = append(actions, runOOMDegradeHook())
+	noteMemoryEvent(fmt.Sprintf("oom_kill %d→%d：运行期 OOM 降级（连接上限 %d）", last, kills, oomDegradeMaxConns))
 	LogWarn("OOM 自适应降级：%s", strings.Join(actions, "；"))
 	return actions
+}
+
+// MemoryEvent 记录最近一次低内存降级/恢复的时间与原因，供面板展示。
+type MemoryEvent struct {
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
+}
+
+func noteMemoryEvent(reason string) {
+	memoryEvent.Store(MemoryEvent{At: time.Now(), Reason: reason})
+}
+
+// MemoryStatus 返回面板需要的四项：配置的模式、运行期状态、最近事件时间与原因。
+func MemoryStatus() (mode, state, eventAt, eventReason string) {
+	mode = "auto"
+	if v := memoryModeCfg.Load(); v != nil {
+		if s, ok := v.(string); ok && s != "" {
+			mode = s
+		}
+	}
+	state = LowMemoryState()
+	if v := memoryEvent.Load(); v != nil {
+		if ev, ok := v.(MemoryEvent); ok {
+			eventAt = ev.At.Format(time.RFC3339)
+			eventReason = ev.Reason
+		}
+	}
+	return mode, state, eventAt, eventReason
 }
 
 // LowMemoryState 返回可直接展示的运行期内存状态，供面板区分
@@ -357,6 +411,7 @@ func TryExitLowMemory() (Settings, bool) {
 	oomConnCap.Store(0)
 	oomDegraded.Store(false)
 	lowMemStreak.Store(0)
+	noteMemoryEvent(fmt.Sprintf("可用内存已恢复（连续 %d 次采样），退出低内存降级", lowMemRecoverSamples))
 	restored := defaultSettings()
 	if v := normalSettings.Load(); v != nil {
 		if got, ok := v.(Settings); ok {

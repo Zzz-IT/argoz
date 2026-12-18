@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,6 +14,8 @@ func resetMemoryGlobals(t *testing.T) {
 	prevStreak := lowMemStreak.Load()
 	prevCap := oomConnCap.Load()
 	prevNormal := normalSettings.Load()
+	prevMode := memoryModeCfg.Load()
+	prevEvent := memoryEvent.Load()
 	t.Cleanup(func() {
 		lowMemoryProfile.Store(prevProfile)
 		lowMemPinned.Store(prevPinned)
@@ -21,6 +24,12 @@ func resetMemoryGlobals(t *testing.T) {
 		oomConnCap.Store(prevCap)
 		if prevNormal != nil {
 			normalSettings.Store(prevNormal)
+		}
+		if prevMode != nil {
+			memoryModeCfg.Store(prevMode)
+		}
+		if prevEvent != nil {
+			memoryEvent.Store(prevEvent)
 		}
 	})
 }
@@ -174,5 +183,65 @@ func TestStatusesClearErrorWhenUp(t *testing.T) {
 func TestRuntimeIntervalUnaffectedByRecoveryLoop(t *testing.T) {
 	if memoryRecoveryEvery != 5*time.Minute {
 		t.Fatalf("恢复检查节拍应为 5 分钟，实际 %s", memoryRecoveryEvery)
+	}
+}
+
+// memory_mode=normal：OOM 事件不得切低内存、不得降低连接准入。
+func TestOOMDegradeHonorsNormalMode(t *testing.T) {
+	resetMemoryGlobals(t)
+	lowMemoryProfile.Store(false)
+	normalPinned.Store(true)
+	lowMemPinned.Store(false)
+	oomDegraded.Store(false)
+	oomConnCap.Store(0)
+	memoryModeCfg.Store("normal")
+
+	actions := applyOOMDegrade(0, 1)
+
+	if LowMemoryActive() {
+		t.Fatal("normal 模式不得进入低内存基线")
+	}
+	if oomConnCap.Load() != 0 {
+		t.Fatalf("normal 模式不得降低连接准入，oomConnCap=%d", oomConnCap.Load())
+	}
+	if LowMemoryState() != "normal" {
+		t.Fatalf("状态应为 normal，实际 %q", LowMemoryState())
+	}
+	joined := strings.Join(actions, "；")
+	if !strings.Contains(joined, "normal") || !strings.Contains(joined, "UDP") {
+		t.Fatalf("动作应说明保持准入并关闭 UDP，实际: %s", joined)
+	}
+	mode, state, _, reason := MemoryStatus()
+	if mode != "normal" && mode != "" {
+		t.Fatalf("配置模式应为 normal，实际 %q", mode)
+	}
+	if state != "normal" || reason == "" {
+		t.Fatalf("状态/事件异常: state=%q reason=%q", state, reason)
+	}
+}
+
+// auto 模式：OOM 事件仍会降级，并记录可恢复的 oom-degraded 状态。
+func TestOOMDegradeAutoModeSetsLowMemory(t *testing.T) {
+	resetMemoryGlobals(t)
+	lowMemoryProfile.Store(false)
+	normalPinned.Store(false)
+	lowMemPinned.Store(false)
+	oomDegraded.Store(false)
+	oomConnCap.Store(0)
+	memoryModeCfg.Store("auto")
+
+	applyOOMDegrade(0, 2)
+
+	if !LowMemoryActive() {
+		t.Fatal("auto 模式 OOM 后应进入低内存基线")
+	}
+	if oomConnCap.Load() != int64(oomDegradeMaxConns) {
+		t.Fatalf("连接上限应降到 %d，实际 %d", oomDegradeMaxConns, oomConnCap.Load())
+	}
+	if LowMemoryState() != "oom-degraded" {
+		t.Fatalf("状态应为 oom-degraded，实际 %q", LowMemoryState())
+	}
+	if _, _, _, reason := MemoryStatus(); !strings.Contains(reason, "OOM 降级") {
+		t.Fatalf("应记录降级原因，实际 %q", reason)
 	}
 }

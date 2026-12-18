@@ -7,13 +7,14 @@
 ### 修复
 
 - **page cache 被当成已用内存**：cgroup 容器的 `memory.current` 含可回收 page cache（现场 128MB 容器里 127MB 有 88MB 是缓存），旧逻辑按 `max-current` 算可用只剩 1MB，触发 `ServeHTTP` 的 503 `low memory`。现在读取 `memory.stat` 的 `inactive_file`（v1 `total_inactive_file`）作为保守可回收量，`EffectiveAvailableMB` 改为 `max - (current - reclaimable)` 再与 `MemAvailable` 取 min。纯只读，非 Linux 回退不变。
+- **memory_mode=normal 被 OOM 降级强行覆盖**：旧实现 `OOMDegrade()` 无视配置直接切进低内存基线并降低连接准入，导致「配了 normal 却 503 且要重启」。现在 OOM 事件按配置模式分流：`normal` 只做不改变准入的清理（关闭 UDP 会话、记录事件），绝不置低内存标志、不降连接预算；`auto/low` 才进入低内存基线（auto 可自动恢复）。
 - **低内存降级无法自动退出**：`lowMemoryProfile` 一旦被 OOM 降级置真就没有复位路径，必须重启进程。现在每 5 分钟评估一次：有效可用内存 ≥ `max(48MB, 有效上限/4)` 且连续 3 次采样达标时，清除降级标志与 OOM 连接上限、按 `memory_mode` 还原用户原始 Settings（连接预算、UDP 能力）、恢复默认 GC 参数，并打「已恢复低内存降级 → normal」日志。显式 `memory_mode=low` 不会被自动退出；恢复过程不重启进程、不断开连接。
 - **cloudflared 错误摘要把 INFO 横幅当错误**：`summariseCloudflared` 改为只从输出尾部倒序找真正的错误行（`ERR/FTL/error=/failed/panic` 等），找不到就返回「cloudflared 退出（无错误输出）：<退出状态>」，不再把 `INFO ... PASS API is reachable` 当成错误显示。
 - **面板显示已恢复的历史错误**：`Statuses()` 在隧道 up 时清空历史错误与重试计划；节点列表与详情只在非 up 状态展示错误，up 时最多显示灰色「累计重连 N 次」。设置页内存模式行附带运行期状态（`oom-degraded` / `auto-low` / `config-low`）。
 
 ### 变更
 
-- `sys.MemInfo` 新增 `CgroupReclaimableMB`；`DaemonInfo` 新增 `memory_state`（normal / config-low / auto-low / oom-degraded）。
+- `sys.MemInfo` 新增 `CgroupReclaimableMB`；`DaemonInfo` 新增 `memory_mode`、`memory_state`（normal / config-low / auto-low / oom-degraded）与最近一次降级/恢复的 `memory_event_at` / `memory_event`，面板设置页展示。
 
 ## [1.6.2] - 2026-12-09
 
