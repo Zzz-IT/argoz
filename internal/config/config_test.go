@@ -353,3 +353,41 @@ func TestFixupMigratesAutoUpdateDefaults(t *testing.T) {
 		t.Fatal("v3 配置应补齐探测开关默认开启")
 	}
 }
+
+func TestParseCgroupReclaimableMB(t *testing.T) {
+	v2 := "anon 33554432\nfile 92274688\nactive_file 4194304\ninactive_file 88080384\n"
+	if got := sys.ParseCgroupReclaimableMB(v2); got != 84 {
+		t.Fatalf("v2 inactive_file 应解析为 84MB，实际 %d", got)
+	}
+	v1 := "cache 92274688\ntotal_inactive_file 88080384\n"
+	if got := sys.ParseCgroupReclaimableMB(v1); got != 84 {
+		t.Fatalf("v1 total_inactive_file 应解析为 84MB，实际 %d", got)
+	}
+	for _, bad := range []string{"", "inactive_file bogus\n", "anon 1024\n"} {
+		if got := sys.ParseCgroupReclaimableMB(bad); got != 0 {
+			t.Fatalf("ParseCgroupReclaimableMB(%q)=%d，期望 0", bad, got)
+		}
+	}
+}
+
+// page cache 顶满但 anon 很低时，可用内存必须把可回收缓存扣掉，不能算出接近 0。
+func TestEffectiveAvailableMBWithReclaimableCache(t *testing.T) {
+	info := sys.MemInfo{CgroupMaxMB: 128, CgroupCurrentMB: 127, CgroupReclaimableMB: 88}
+	if got := info.EffectiveAvailableMB(); got != 89 {
+		t.Fatalf("可用内存应为 89MB（128-(127-88)），实际 %d", got)
+	}
+	// MemAvailable 更小（宿主层面已紧张）时取安全侧。
+	info.AvailableMB = 20
+	if got := info.EffectiveAvailableMB(); got != 20 {
+		t.Fatalf("应与 MemAvailable 取 min=20，实际 %d", got)
+	}
+	// 可回收量大于 current（异常数据）时按 0 已用处理，不产生负数。
+	info = sys.MemInfo{CgroupMaxMB: 64, CgroupCurrentMB: 10, CgroupReclaimableMB: 20}
+	if got := info.EffectiveAvailableMB(); got != 64 {
+		t.Fatalf("异常数据应按 0 已用处理=64，实际 %d", got)
+	}
+	// 无 cgroup 上限时保持 MemAvailable。
+	if got := (sys.MemInfo{TotalMB: 512, AvailableMB: 200}).EffectiveAvailableMB(); got != 200 {
+		t.Fatalf("无 cgroup 上限应为 200，实际 %d", got)
+	}
+}

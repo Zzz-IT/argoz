@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -194,7 +195,7 @@ func TestSummariseCloudflared(t *testing.T) {
 		"OPTIONS:",
 		"   --help, -h  show help",
 	}
-	got := summariseCloudflared(lines)
+	got := summariseCloudflared(lines, errors.New("exit status 1"))
 	if !contains(got, "Incorrect Usage") {
 		t.Fatalf("应优先返回真正的错误行，实际: %q", got)
 	}
@@ -202,9 +203,16 @@ func TestSummariseCloudflared(t *testing.T) {
 		t.Fatalf("不应把 usage 末尾当成错误: %q", got)
 	}
 
-	// 无明确错误时退化为首行
-	got2 := summariseCloudflared([]string{"2026-10-22 INF Starting tunnel", "2026-10-22 INF Version 2026.2.0"})
-	if !contains(got2, "Starting tunnel") {
-		t.Fatalf("应退化为首行，实际: %q", got2)
+	// 只有 INFO 横幅时不能把横幅当错误；要明确说明无错误输出并带上退出状态。
+	got2 := summariseCloudflared([]string{"2026-10-22 INF Starting tunnel", "2026-10-22 INF PASS API is reachable"}, errors.New("signal: killed"))
+	if contains(got2, "Starting tunnel") || contains(got2, "PASS") {
+		t.Fatalf("INFO 横幅不应被当作错误: %q", got2)
+	}
+	if !contains(got2, "无错误输出") || !contains(got2, "signal: killed") {
+		t.Fatalf("应说明无错误输出并带退出状态，实际: %q", got2)
+	}
+	// 没有退出错误时（clean exit）不编造错误。
+	if got3 := summariseCloudflared([]string{"INF Starting tunnel"}, nil); got3 != "" {
+		t.Fatalf("无退出错误时不应返回错误行，实际: %q", got3)
 	}
 }

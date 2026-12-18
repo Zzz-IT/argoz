@@ -17,16 +17,19 @@ const (
 // MemInfo 汇总 /proc/meminfo、cgroup 内存与当前工作目录的磁盘/inode 状态。
 // 内存字段单位均为 MB；未知或无上限用 0 表示。
 type MemInfo struct {
-	TotalMB         int   // /proc/meminfo MemTotal MB；未知 0
-	AvailableMB     int   // /proc/meminfo MemAvailable MB；未知 0
-	CgroupMaxMB     int   // cgroup v2 memory.max / v1 memory.limit_in_bytes MB；无限制或未知 0
-	CgroupCurrentMB int   // cgroup v2 memory.current / v1 memory.usage_in_bytes MB；未知 0
-	OOMKills        int64 // memory.events 的 oom_kill 累计（v2）；v1 取 memory.oom_control 的 oom_kill 或 0
-	DiskFreeMB      int64 // statfs(".") 可用空间 MB；未知 0
-	InodesFree      int64 // statfs(".") 可用 inode；未知 0
-	InodesTotal     int64 // statfs(".") 总 inode；未知 0
-	LowMemory       bool  // 由 EffectiveLimitMB() 判定，<=LowMemoryLimitMB
-	Known           bool  // 是否读到任何可信内存数据
+	TotalMB         int // /proc/meminfo MemTotal MB；未知 0
+	AvailableMB     int // /proc/meminfo MemAvailable MB；未知 0
+	CgroupMaxMB     int // cgroup v2 memory.max / v1 memory.limit_in_bytes MB；无限制或未知 0
+	CgroupCurrentMB int // cgroup v2 memory.current / v1 memory.usage_in_bytes MB；未知 0
+	// CgroupReclaimableMB 是 cgroup 内可回收的 page cache（inactive_file），
+	// 计算可用内存时应从 current 里扣除，否则缓存顶满会被误判成「内存耗尽」。
+	CgroupReclaimableMB int   `json:"cgroup_reclaimable_mb,omitempty"`
+	OOMKills            int64 // memory.events 的 oom_kill 累计（v2）；v1 取 memory.oom_control 的 oom_kill 或 0
+	DiskFreeMB          int64 // statfs(".") 可用空间 MB；未知 0
+	InodesFree          int64 // statfs(".") 可用 inode；未知 0
+	InodesTotal         int64 // statfs(".") 总 inode；未知 0
+	LowMemory           bool  // 由 EffectiveLimitMB() 判定，<=LowMemoryLimitMB
+	Known               bool  // 是否读到任何可信内存数据
 }
 
 // EffectiveLimitMB 返回运行时真正的内存上限：cgroup 限制优先，否则宿主总内存。
@@ -38,13 +41,19 @@ func (m MemInfo) EffectiveLimitMB() int {
 }
 
 // EffectiveAvailableMB 返回运行时真正可用的内存（MB）。
-// cgroup 有上限时取 min(MemAvailable, Max-Current)；否则取 MemAvailable。
-// MemAvailable 未知（0）时以 cgroup 剩余额度为准；已用超过上限按 0 处理。
+// cgroup 有上限时按 max - (current - reclaimable) 计算剩余额度，其中
+// reclaimable 是可回收 page cache（内存压力下内核会先回收它，不是真实占用）；
+// 再与 MemAvailable 取 min —— MemAvailable 已经扣除了可回收缓存，两者取小是安全侧。
+// 两者都未知时回退原有逻辑；已用超过上限按 0 处理。
 func (m MemInfo) EffectiveAvailableMB() int {
 	if m.CgroupMaxMB <= 0 {
 		return m.AvailableMB
 	}
-	remaining := max(m.CgroupMaxMB-m.CgroupCurrentMB, 0)
+	used := m.CgroupCurrentMB - m.CgroupReclaimableMB
+	if used < 0 {
+		used = 0
+	}
+	remaining := max(m.CgroupMaxMB-used, 0)
 	if m.AvailableMB <= 0 {
 		return remaining
 	}
@@ -52,6 +61,28 @@ func (m MemInfo) EffectiveAvailableMB() int {
 		return remaining
 	}
 	return m.AvailableMB
+}
+
+// ParseCgroupReclaimableMB 从 memory.stat 读取可回收 page cache（MB）。
+// 采用 inactive_file（v1 为 total_inactive_file）而不是 file-active_file：
+// inactive 链表上的文件页是内核 LRU 中最先回收的部分，取值保守，
+// 不会把仍在活跃使用的缓存误算成可用内存。
+func ParseCgroupReclaimableMB(data string) int {
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] != "inactive_file" && fields[0] != "total_inactive_file" {
+			continue
+		}
+		n, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || n < 0 {
+			return 0
+		}
+		return int(n / bytesPerMB)
+	}
+	return 0
 }
 
 // WithDerived 依据原始数值重算 Known / LowMemory 派生字段。
@@ -68,7 +99,7 @@ func (m MemInfo) WithDerived() MemInfo {
 func ReadMemInfo() MemInfo {
 	m := MemInfo{}
 	m.TotalMB, m.AvailableMB = readProcMemInfo()
-	m.CgroupMaxMB, m.CgroupCurrentMB, m.OOMKills = readCgroupMemory()
+	m.CgroupMaxMB, m.CgroupCurrentMB, m.CgroupReclaimableMB, m.OOMKills = readCgroupMemory()
 	m.DiskFreeMB = diskFreeMB(".")
 	m.InodesFree, m.InodesTotal = DiskInodes(".")
 	return m.WithDerived()

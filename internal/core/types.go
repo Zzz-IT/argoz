@@ -11,6 +11,15 @@ type DaemonInfo struct {
 	// LowMemory 是运行期实际生效的低内存状态（含 OOM 降级），
 	// 面板据此隐藏自更新开关等与低内存互斥的入口。
 	LowMemory bool `json:"low_memory"`
+	// MemoryState 区分 normal / config-low / auto-low / oom-degraded，
+	// 让面板能显示「为什么是低内存」以及是否已恢复。
+	MemoryState string `json:"memory_state,omitempty"`
+	// MemoryMode 是配置里的 memory_mode（normal/auto/low），与 MemoryState 对照
+	// 可一眼看出「配置 normal 却被降级」这类矛盾。
+	MemoryMode string `json:"memory_mode,omitempty"`
+	// MemoryEventAt/MemoryEvent 是最近一次降级或恢复的时间与原因。
+	MemoryEventAt string `json:"memory_event_at,omitempty"`
+	MemoryEvent   string `json:"memory_event,omitempty"`
 }
 
 type UpdateInfo struct {

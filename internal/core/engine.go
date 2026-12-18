@@ -161,6 +161,12 @@ func (e *Engine) Statuses() []NodeStatus {
 				st.NextRetry = next
 				st.Restarts = restarts
 			}
+			// 隧道已 up：历史错误与重试计划不再展示，避免面板把已恢复的
+			// 错误一直标红（Restarts 保留作弱提示）。
+			if st.State == "up" {
+				st.Err = ""
+				st.NextRetry = time.Time{}
+			}
 		}
 		out = append(out, st)
 	}

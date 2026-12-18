@@ -981,15 +981,20 @@ func serviceInstalled() bool {
 func (e *Engine) Info() DaemonInfo {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
+	mode, state, evAt, evReason := MemoryStatus()
 	return DaemonInfo{
-		PID:        os.Getpid(),
-		UptimeSec:  int64(time.Since(procStart).Seconds()),
-		MemBytes:   int64(m.Alloc),
-		Goroutines: runtime.NumGoroutine(),
-		Version:    config.Version,
-		Nodes:      len(e.Nodes()),
-		DataDir:    e.dataDir,
-		LowMemory:  LowMemoryActive(),
+		PID:           os.Getpid(),
+		UptimeSec:     int64(time.Since(procStart).Seconds()),
+		MemBytes:      int64(m.Alloc),
+		Goroutines:    runtime.NumGoroutine(),
+		Version:       config.Version,
+		Nodes:         len(e.Nodes()),
+		DataDir:       e.dataDir,
+		LowMemory:     LowMemoryActive(),
+		MemoryState:   state,
+		MemoryMode:    mode,
+		MemoryEventAt: evAt,
+		MemoryEvent:   evReason,
 	}
 }
 
