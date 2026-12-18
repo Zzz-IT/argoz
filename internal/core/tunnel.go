@@ -663,7 +663,7 @@ func (t *Tunnel) runOnce(ctx context.Context) error {
 			msg:  "cloudflared 45 秒内未注册到 Cloudflare 边缘，已重启",
 		}
 	}
-	if msg := summariseCloudflared(tail); msg != "" {
+	if msg := summariseCloudflared(tail, waitErr); msg != "" {
 		kind := classifyFailureText(fullText + "\n" + errorString(waitErr))
 		if (kind == tunnelFailureBinarySuspect || kind == tunnelFailureOOM) && waitErr != nil && !strings.Contains(msg, waitErr.Error()) {
 			msg += "；" + waitErr.Error()
@@ -720,22 +720,28 @@ func tunnelScanMaxBuf() int {
 	return 1 << 20
 }
 
-// summariseCloudflared 从输出尾部挑一行最有诊断价值的错误
-func summariseCloudflared(lines []string) string {
-	if len(lines) == 0 {
-		return ""
+// summariseCloudflared 从输出尾部挑一行最有诊断价值的错误。
+// 只从末尾往前找真正的错误行；INFO/WRN 横幅（例如 "PASS API is reachable"）
+// 哪怕出现在 tail 里也绝不当作错误返回。没有错误行时明确说明「无错误输出」，
+// 并把退出状态带上——旧实现退化为 lines[0]，会把启动横幅当错误显示。
+func summariseCloudflared(lines []string, exitErr error) string {
+	keys := []string{
+		"incorrect usage", "flag provided but not defined", "unknown flag",
+		"err=", "error", "failed", "failure", "fatal", "ftl", "panic",
+		"out of memory", "oom", "segmentation fault", "sigsegv",
 	}
-	keys := []string{"incorrect usage", "flag provided but not defined", "unknown flag", "failed", "error", "err=", "cannot", "no such", "out of memory", "oom", "segmentation fault", "sigsegv"}
-	for _, l := range lines {
-		low := strings.ToLower(l)
+	for i := len(lines) - 1; i >= 0; i-- {
+		low := strings.ToLower(lines[i])
 		for _, k := range keys {
 			if strings.Contains(low, k) {
-				return strings.TrimSpace(l)
+				return strings.TrimSpace(lines[i])
 			}
 		}
 	}
-	// 退化为第一条非空行（cloudflared 的首行通常带版本与运行模式）
-	return strings.TrimSpace(lines[0])
+	if exitErr != nil {
+		return fmt.Sprintf("cloudflared 退出（无错误输出）：%v", exitErr)
+	}
+	return ""
 }
 
 // cloudflaredLookup / commandContext 可被测试替换

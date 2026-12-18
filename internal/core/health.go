@@ -183,6 +183,7 @@ func (e *Engine) StartHealth() {
 
 	go e.probeLoop(ctx)
 	go e.runtimeLoop(ctx)
+	go e.recoveryLoop(ctx)
 	// 后台自更新：仅 daemon 且非低内存模式生效，内部自行判定开关与到期时间。
 	e.startAutoUpdate(ctx)
 }
@@ -317,6 +318,45 @@ func (e *Engine) repairListener(id string) {
 
 	rt.startServer(ln)
 	LogOK("节点 [%s] 监听已重建 (%s:%d)", node.Name, settings.Listen, port)
+}
+
+// recoveryLoop 每 5 分钟评估是否已离开低内存降级。独立于 L4 采样周期：
+// 低内存模式下 L4 会降频到 10 分钟，不能因此把 3 次确认（约 15 分钟）拉成半小时。
+// 只读内存数据，恢复时不重启进程、不断开已有连接。
+func (e *Engine) recoveryLoop(ctx context.Context) {
+	t := time.NewTicker(memoryRecoveryEvery)
+	defer t.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+
+		if !LowMemoryActive() {
+			lowMemStreak.Store(0)
+			continue
+		}
+		info := currentMemInfo()
+		avail := info.EffectiveAvailableMB()
+		exitMB := lowMemoryExitThresholdMB(info.EffectiveLimitMB())
+		n, reached := nextRecoveryStreak(avail, exitMB, int(lowMemStreak.Load()))
+		lowMemStreak.Store(int64(n))
+		if !reached {
+			LogDebug("低内存恢复检查：可用 %dMB / 退出阈值 %dMB（连续 %d/%d），保持降级",
+				avail, exitMB, n, lowMemRecoverSamples)
+			continue
+		}
+		restored, ok := TryExitLowMemory()
+		if !ok {
+			lowMemStreak.Store(0)
+			continue
+		}
+		e.applyRecoveredSettings(restored)
+		LogWarn("已恢复低内存降级 → normal（可用 %dMB ≥ 阈值 %dMB，连续 %d 次采样）；连接预算与 UDP 按原配置恢复",
+			avail, exitMB, n)
+	}
 }
 
 // ---------- L4：运行时自检 ----------

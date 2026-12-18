@@ -24,6 +24,11 @@ var (
 	defaultSettings = config.DefaultSettings
 )
 
+const (
+	MemoryModeLow  = config.MemoryModeLow
+	MemoryModeAuto = config.MemoryModeAuto
+)
+
 var (
 	LogInfo         = logx.LogInfo
 	LogOK           = logx.LogOK

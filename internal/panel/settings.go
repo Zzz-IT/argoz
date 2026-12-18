@@ -237,6 +237,20 @@ func memoryModeText(mode string) string {
 	}
 }
 
+// memoryStateText 把运行期内存状态（normal/config-low/auto-low/oom-degraded）
+// 转成面板上的简短说明；normal 返回空串。
+func memoryStateText(state string) string {
+	switch state {
+	case "oom-degraded":
+		return "运行期 OOM 降级中"
+	case "auto-low":
+		return "运行期已自动降级"
+	case "config-low":
+		return "按配置低内存运行"
+	}
+	return ""
+}
+
 func memoryModeHelp(mode string) string {
 	switch normalizeMemoryModeValue(mode) {
 	case "low":

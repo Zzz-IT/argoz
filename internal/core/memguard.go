@@ -3,6 +3,7 @@ package core
 import (
 	"argoz/internal/sys"
 	"fmt"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -20,6 +21,13 @@ const (
 	oomDegradeMaxConns = 8
 	// memCacheTTL 是热路径可用内存缓存的有效期，避免每次请求都读 /proc 与 cgroup 文件。
 	memCacheTTL = 5 * time.Second
+
+	// 低内存降级的退出阈值与确认采样数：
+	// 进入阈值仍是 memoryReserveMB(16MB)，退出阈值取 max(48MB, 上限/4)，
+	// 并要求连续 3 次采样（每 5 分钟）都在阈值以上，避免容量振荡时来回切换。
+	lowMemExitMinMB      = 48
+	lowMemRecoverSamples = 3
+	memoryRecoveryEvery  = 5 * time.Minute
 )
 
 var (
@@ -30,6 +38,10 @@ var (
 	configuredMaxConns atomic.Int64 // ConfigureMemory 传入的 MaxConns，0 表示未初始化
 	oomConnCap         atomic.Int64 // >0 时覆盖连接预算上限（OOM 降级）
 	lastOOMKills       atomic.Int64 // daemon 运行期上次观测到的 cgroup oom_kill 累计
+	lowMemPinned       atomic.Bool  // 用户显式 memory_mode=low：不自动退出
+	oomDegraded        atomic.Bool  // 运行期 OOM 降级中（区别于配置/自动低内存）
+	lowMemStreak       atomic.Int64 // 连续「可用内存高于退出阈值」的采样次数
+	normalSettings     atomic.Value // 降级前用户原本的 Settings，恢复时还原
 
 	oomMu          sync.Mutex // 保护 OOM 基线与幂等判定
 	oomBaselineSet bool
@@ -43,6 +55,13 @@ var (
 func ConfigureMemory(s Settings) Settings {
 	info := currentMemInfo()
 	limit := info.EffectiveLimitMB()
+
+	// 保存用户原始设置：从降级恢复时用它还原连接预算与 UDP 能力。
+	normalSettings.Store(s)
+	lowMemPinned.Store(strings.EqualFold(strings.TrimSpace(s.MemoryMode), MemoryModeLow))
+	oomDegraded.Store(false)
+	lowMemStreak.Store(0)
+
 	low := s.EffectiveLowMemory(limit)
 	lowMemoryProfile.Store(low)
 	configuredMaxConns.Store(int64(s.MaxConns))
@@ -279,8 +298,87 @@ func OOMDegrade() []string {
 		fmt.Sprintf("MaxConns 连接预算上限已降到 %d", oomDegradeMaxConns),
 	}
 	lowMemoryProfile.Store(true)
+	oomDegraded.Store(true)
 	oomConnCap.Store(int64(oomDegradeMaxConns))
 	actions = append(actions, runOOMDegradeHook())
 	LogWarn("OOM 自适应降级：%s", strings.Join(actions, "；"))
 	return actions
+}
+
+// LowMemoryState 返回可直接展示的运行期内存状态，供面板区分
+// 「配置为低内存」与「运行期 OOM 降级」。
+func LowMemoryState() string {
+	if !lowMemoryProfile.Load() {
+		return "normal"
+	}
+	if lowMemPinned.Load() {
+		return "config-low"
+	}
+	if oomDegraded.Load() {
+		return "oom-degraded"
+	}
+	return "auto-low"
+}
+
+// lowMemoryExitThresholdMB 返回退出低内存降级的可用内存阈值：
+// max(48MB, 有效上限/4)。进入阈值仍是 16MB，二者之间形成迟滞区。
+func lowMemoryExitThresholdMB(limitMB int) int {
+	if limitMB <= 0 {
+		return lowMemExitMinMB
+	}
+	if q := limitMB / 4; q > lowMemExitMinMB {
+		return q
+	}
+	return lowMemExitMinMB
+}
+
+// nextRecoveryStreak 推进「可用内存已恢复」的连续计数；返回新的计数与是否达到
+// 退出所需的采样数。纯函数，便于测试迟滞与震荡场景。
+func nextRecoveryStreak(availMB, exitMB, streak int) (int, bool) {
+	if exitMB <= 0 || availMB < exitMB {
+		return 0, false
+	}
+	streak++
+	return streak, streak >= lowMemRecoverSamples
+}
+
+// TryExitLowMemory 在确认可用内存已恢复后退出运行期低内存降级：
+// 清降级标志与 OOM 连接上限，恢复默认 GC 参数，并返回用户原始 Settings。
+// 用户显式设置 memory_mode=low 时不退出（配置意图优先）。
+func TryExitLowMemory() (Settings, bool) {
+	if !lowMemoryProfile.Load() || lowMemPinned.Load() {
+		return Settings{}, false
+	}
+	debug.SetGCPercent(100)
+	debug.SetMemoryLimit(math.MaxInt64)
+	_ = os.Unsetenv("GOMEMLIMIT")
+	_ = os.Unsetenv("GOGC")
+	lowMemoryProfile.Store(false)
+	oomConnCap.Store(0)
+	oomDegraded.Store(false)
+	lowMemStreak.Store(0)
+	restored := defaultSettings()
+	if v := normalSettings.Load(); v != nil {
+		if got, ok := v.(Settings); ok {
+			restored = got
+		}
+	}
+	return restored, true
+}
+
+// applyRecoveredSettings 把降级前的设置写回引擎与各节点运行时，
+// 恢复连接预算与 UDP 能力；不重启监听、不断开已有连接。
+func (e *Engine) applyRecoveredSettings(s Settings) {
+	e.mu.Lock()
+	e.cfg.Settings = s
+	rts := make([]*nodeRuntime, 0, len(e.rt))
+	for _, rt := range e.rt {
+		rts = append(rts, rt)
+	}
+	e.mu.Unlock()
+	for _, rt := range rts {
+		rt.mu.Lock()
+		rt.settings = s
+		rt.mu.Unlock()
+	}
 }

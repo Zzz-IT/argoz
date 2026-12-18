@@ -6,7 +6,7 @@ package sys
 
 func readProcMemInfo() (totalMB, availableMB int) { return 0, 0 }
 
-func readCgroupMemory() (maxMB, currentMB int, oomKills int64) { return 0, 0, 0 }
+func readCgroupMemory() (maxMB, currentMB, reclaimableMB int, oomKills int64) { return 0, 0, 0, 0 }
 
 // DiskInodes 非 Linux 平台返回 0,0（未知）。
 func DiskInodes(dir string) (free, total int64) { return 0, 0 }

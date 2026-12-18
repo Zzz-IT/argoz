@@ -119,7 +119,8 @@ func showNodeList(e rpc.API) string {
 					padLeft(strconv.Itoa(st.Node.Port), 5), stateCell(st.State, 10),
 					padLeft(strconv.Itoa(int(st.Conns)), 5))
 			}
-			if issue == nil && (st.Err != "" || st.State == "degraded" || st.State == "err") {
+			// up 状态只展示（下方弱提示）不报错：历史 error 不影响当前健康状态。
+			if issue == nil && st.State != "up" && (st.Err != "" || st.State == "degraded" || st.State == "err") {
 				s := st
 				issue = &s
 			}
@@ -164,7 +165,12 @@ func detailLines(node Node, st NodeStatus, settings Settings) []string {
 	w := termWidth()
 	var lines []string
 
-	if st.Restarts > 0 || !st.NextRetry.IsZero() || st.Err != "" {
+	if st.State == "up" {
+		// 已恢复：最多显示弱提示，不把历史错误标红。
+		if st.Restarts > 0 {
+			lines = append(lines, "  "+ColorGrey+"累计重连 "+strconv.Itoa(st.Restarts)+" 次"+ColorReset, "")
+		}
+	} else if st.Restarts > 0 || !st.NextRetry.IsZero() || st.Err != "" {
 		info := "重启 " + strconv.Itoa(st.Restarts) + " 次"
 		if !st.NextRetry.IsZero() {
 			if d := time.Until(st.NextRetry); d > 0 {

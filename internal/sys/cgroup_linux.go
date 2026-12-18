@@ -24,7 +24,8 @@ func readProcMemInfo() (totalMB, availableMB int) {
 }
 
 // readCgroupMemory 优先 cgroup v2，回退 cgroup v1；全部读取失败返回 0。
-func readCgroupMemory() (maxMB, currentMB int, oomKills int64) {
+// reclaimable 来自 memory.stat 的 inactive_file（v1: total_inactive_file）。
+func readCgroupMemory() (maxMB, currentMB, reclaimableMB int, oomKills int64) {
 	v2Roots, v1Roots := cgroupRoots()
 	for _, root := range v2Roots {
 		raw, err := os.ReadFile(filepath.Join(root, "memory.max"))
@@ -35,10 +36,13 @@ func readCgroupMemory() (maxMB, currentMB int, oomKills int64) {
 		if cur, err := os.ReadFile(filepath.Join(root, "memory.current")); err == nil {
 			currentMB = ParseCgroupMB(string(cur))
 		}
+		if stat, err := os.ReadFile(filepath.Join(root, "memory.stat")); err == nil {
+			reclaimableMB = ParseCgroupReclaimableMB(string(stat))
+		}
 		if ev, err := os.ReadFile(filepath.Join(root, "memory.events")); err == nil {
 			oomKills = ParseOOMKills(string(ev))
 		}
-		return maxMB, currentMB, oomKills
+		return maxMB, currentMB, reclaimableMB, oomKills
 	}
 	for _, root := range v1Roots {
 		raw, err := os.ReadFile(filepath.Join(root, "memory.limit_in_bytes"))
@@ -49,12 +53,15 @@ func readCgroupMemory() (maxMB, currentMB int, oomKills int64) {
 		if cur, err := os.ReadFile(filepath.Join(root, "memory.usage_in_bytes")); err == nil {
 			currentMB = ParseCgroupMB(string(cur))
 		}
+		if stat, err := os.ReadFile(filepath.Join(root, "memory.stat")); err == nil {
+			reclaimableMB = ParseCgroupReclaimableMB(string(stat))
+		}
 		if oom, err := os.ReadFile(filepath.Join(root, "memory.oom_control")); err == nil {
 			oomKills = ParseOOMKills(string(oom))
 		}
-		return maxMB, currentMB, oomKills
+		return maxMB, currentMB, reclaimableMB, oomKills
 	}
-	return 0, 0, 0
+	return 0, 0, 0, 0
 }
 
 // cgroupRoots 先尝试标准挂载点，再尝试 /proc/self/cgroup 暴露的命名空间路径。
