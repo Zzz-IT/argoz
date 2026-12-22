@@ -391,3 +391,28 @@ func TestEffectiveAvailableMBWithReclaimableCache(t *testing.T) {
 		t.Fatalf("无 cgroup 上限应为 200，实际 %d", got)
 	}
 }
+
+func TestPlanMemoryHigh(t *testing.T) {
+	max128 := "134217728" // 128MiB
+	target := int64(96 << 20)
+	cases := []struct {
+		name    string
+		maxRaw  string
+		highRaw string
+		want    bool
+		target  int64
+	}{
+		{"无上限", "max", "max", false, 0},
+		{"非法 max", "bogus", "max", false, 0},
+		{"high 为 max 时写入 75%", max128, "max\n", true, target},
+		{"high 高于目标时重写", max128, "125829120", true, target}, // 120MiB
+		{"high 低于目标时不动", max128, "67108864", false, target}, // 64MiB
+		{"high 缺失视为 max", max128, "", true, target},
+	}
+	for _, tc := range cases {
+		write, got := sys.PlanMemoryHigh(tc.maxRaw, tc.highRaw)
+		if write != tc.want || got != tc.target {
+			t.Fatalf("%s: 期望 write=%v target=%d，实际 write=%v target=%d", tc.name, tc.want, tc.target, write, got)
+		}
+	}
+}

@@ -993,6 +993,7 @@ func (e *Engine) Info() DaemonInfo {
 		LowMemory:     LowMemoryActive(),
 		MemoryState:   state,
 		MemoryMode:    mode,
+		MemoryHighMB:  lastMemInfo().CgroupHighMB,
 		MemoryEventAt: evAt,
 		MemoryEvent:   evReason,
 	}

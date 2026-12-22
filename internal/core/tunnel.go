@@ -217,16 +217,43 @@ func classifyTunnelFailure(err error) tunnelFailureKind {
 	return classifyFailureText(err.Error())
 }
 
+// oomRetryDelay 是 OOM 后的快速重启阶梯：5s → 15s → 60s → 5min 封顶。
+// 旧阶梯从 3 分钟起步，用户看到的是「OOM 后三分钟连不上」；cloudflared 被
+// 内核杀掉后应尽快重连，连续 OOM 才逐步退避（稳定 10 分钟后由 planRetry 清零）。
 func oomRetryDelay(n int) time.Duration {
 	n = xutil.ClampInt(n, 1, 4)
-	d := 3 * time.Minute
-	for i := 1; i < n; i++ {
-		d *= 2
+	ladder := []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second, 5 * time.Minute}
+	return jitterFn(ladder[n-1])
+}
+
+// cloudflaredGoMemLimit 按 cgroup 有效上限推导 cloudflared 的 GOMEMLIMIT：
+// 上限/3 向下取整到 8MiB 并夹到 [24MiB, 96MiB]（128MiB 容器 -> 40MiB）。
+// 只设 GOMEMLIMIT、不动 GOGC；外部已设置时调用方不覆盖。
+func cloudflaredGoMemLimit(limitMB int) string {
+	if limitMB <= 0 {
+		return ""
 	}
-	if d > 24*time.Minute {
-		d = 24 * time.Minute
+	mb := limitMB / 3
+	mb = (mb / 8) * 8
+	if mb < 24 {
+		mb = 24
 	}
-	return jitterFn(d)
+	if mb > 96 {
+		mb = 96
+	}
+	return fmt.Sprintf("%dMiB", mb)
+}
+
+// cloudflaredMemoryEnv 返回需要追加给 cloudflared 的环境变量。
+func cloudflaredMemoryEnv() []string {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return nil
+	}
+	v := cloudflaredGoMemLimit(CurrentMemInfo().EffectiveLimitMB())
+	if v == "" {
+		return nil
+	}
+	return []string{"GOMEMLIMIT=" + v}
 }
 
 // Tunnel 一条隧道的监督器（cloudflared 子进程）
@@ -564,6 +591,12 @@ func (t *Tunnel) runOnce(ctx context.Context) error {
 	LogDebug("执行: %s %s", bin, strings.Join(args, " "))
 
 	cmd := commandContext(ctx, bin, args...)
+	// Go 运行时按堆软上限更积极地 GC：cgroup memory.high 负责节流，GOMEMLIMIT
+	// 让 cloudflared 自己提前回收，两者配合降低突发峰值。
+	if extra := cloudflaredMemoryEnv(); len(extra) > 0 {
+		cmd.Env = append(os.Environ(), extra...)
+		LogDebug("cloudflared 环境：%s", strings.Join(extra, " "))
+	}
 	cmd.SysProcAttr = ChildDeathAttr()
 	// 自成独立进程组，配合 orphan_linux.go 的进程组 kill 清理孤儿。
 	setProcessGroup(cmd)

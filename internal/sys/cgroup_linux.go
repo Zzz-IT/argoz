@@ -5,6 +5,7 @@ package sys
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -62,6 +63,47 @@ func readCgroupMemory() (maxMB, currentMB, reclaimableMB int, oomKills int64) {
 		return maxMB, currentMB, reclaimableMB, oomKills
 	}
 	return 0, 0, 0, 0
+}
+
+// readCgroupHighMB 读取 cgroup v2 memory.high（软上限）；未知或无限制返回 0。
+func readCgroupHighMB() int {
+	v2Roots, _ := cgroupRoots()
+	for _, root := range v2Roots {
+		if raw, err := os.ReadFile(filepath.Join(root, "memory.high")); err == nil {
+			return ParseCgroupMB(string(raw))
+		}
+	}
+	return 0
+}
+
+// EnsureMemoryHigh 在 cgroup v2 上把 memory.high 设为 memory.max 的 75%：
+// 软上限只触发回收/节流，不会 OOM kill；已有人设了更低值时不覆盖。
+// 返回目标字节数、是否实际写入与错误；容器未限制或无 v2 时返回 (0,false,nil)。
+func EnsureMemoryHigh() (targetBytes int64, wrote bool, err error) {
+	v2Roots, _ := cgroupRoots()
+	var lastErr error
+	found := false
+	for _, root := range v2Roots {
+		maxRaw, rerr := os.ReadFile(filepath.Join(root, "memory.max"))
+		if rerr != nil {
+			continue
+		}
+		found = true
+		highRaw, _ := os.ReadFile(filepath.Join(root, "memory.high"))
+		write, target := PlanMemoryHigh(string(maxRaw), string(highRaw))
+		if !write {
+			return target, false, nil
+		}
+		if werr := os.WriteFile(filepath.Join(root, "memory.high"), []byte(strconv.FormatInt(target, 10)+"\n"), 0o644); werr != nil {
+			lastErr = werr
+			continue
+		}
+		return target, true, nil
+	}
+	if !found {
+		return 0, false, nil
+	}
+	return 0, false, lastErr
 }
 
 // cgroupRoots 先尝试标准挂载点，再尝试 /proc/self/cgroup 暴露的命名空间路径。
