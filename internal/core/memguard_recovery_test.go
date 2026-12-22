@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"argoz/internal/sys"
 )
 
 func resetMemoryGlobals(t *testing.T) {
@@ -243,5 +245,67 @@ func TestOOMDegradeAutoModeSetsLowMemory(t *testing.T) {
 	}
 	if _, _, _, reason := MemoryStatus(); !strings.Contains(reason, "OOM 降级") {
 		t.Fatalf("应记录降级原因，实际 %q", reason)
+	}
+}
+
+func TestCloudflaredGoMemLimit(t *testing.T) {
+	cases := map[int]string{
+		0:   "",
+		64:  "24MiB",
+		96:  "32MiB",
+		128: "40MiB",
+		256: "80MiB",
+		512: "96MiB",
+	}
+	for limit, want := range cases {
+		if got := cloudflaredGoMemLimit(limit); got != want {
+			t.Fatalf("limit=%d 期望 %q，实际 %q", limit, want, got)
+		}
+	}
+	// 外部已设置 GOMEMLIMIT 时不覆盖。
+	t.Setenv("GOMEMLIMIT", "64MiB")
+	if extra := cloudflaredMemoryEnv(); len(extra) != 0 {
+		t.Fatalf("外部 GOMEMLIMIT 不应被覆盖，实际 %v", extra)
+	}
+}
+
+func TestOOMRetryDelayLadder(t *testing.T) {
+	withNoJitter(t)
+	want := []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second, 5 * time.Minute}
+	for i, w := range want {
+		if got := oomRetryDelay(i + 1); got != w {
+			t.Fatalf("第 %d 次 OOM 重试应为 %s，实际 %s", i+1, w, got)
+		}
+	}
+	for _, n := range []int{5, 9, 100} {
+		if got := oomRetryDelay(n); got != 5*time.Minute {
+			t.Fatalf("第 %d 次应封顶 5 分钟，实际 %s", n, got)
+		}
+	}
+	if got := oomRetryDelay(0); got != 5*time.Second {
+		t.Fatalf("计数 0 应按第 1 档 5s，实际 %s", got)
+	}
+}
+
+func TestUpdateMemoryBlockReason(t *testing.T) {
+	cases := []struct {
+		name  string
+		info  sys.MemInfo
+		block bool
+	}{
+		{"电流达 high 90%", sys.MemInfo{CgroupHighMB: 96, CgroupCurrentMB: 90}, true},
+		{"电流未达 high 90%", sys.MemInfo{CgroupHighMB: 96, CgroupCurrentMB: 80}, false},
+		{"可用低于 24MB", sys.MemInfo{AvailableMB: 10}, true},
+		{"可用充足", sys.MemInfo{AvailableMB: 100}, false},
+		{"无数据不阻塞", sys.MemInfo{}, false},
+	}
+	for _, tc := range cases {
+		block, reason := updateMemoryBlockReason(tc.info)
+		if block != tc.block {
+			t.Fatalf("%s: 期望 block=%v，实际 %v（%s）", tc.name, tc.block, block, reason)
+		}
+		if block && reason == "" {
+			t.Fatalf("%s: 阻塞时必须给出原因", tc.name)
+		}
 	}
 }

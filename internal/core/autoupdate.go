@@ -265,6 +265,15 @@ func (e *Engine) autoUpdateRound(ctx context.Context) {
 		}
 		return
 	}
+	// 内存吃紧时跳过后台下载：本体与 cloudflared 的更新包都有数十 MB，
+	// 在 128MiB 容器里下载会把内存顶爆。手动 argoz update 不受此限制。
+	if blocked, reason := backgroundUpdateBlocked(); blocked {
+		LogDebug("自动更新：%s，本轮跳过（内存吃紧）", reason)
+		if changed {
+			saveAutoUpdateState(statePath, st)
+		}
+		return
+	}
 
 	if autoUpdateDue(st, now) {
 		e.autoUpdateSelf(ctx, &st, now)

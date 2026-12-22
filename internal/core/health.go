@@ -477,6 +477,9 @@ func (e *Engine) runtimeLoop(ctx context.Context) {
 		case <-t.C:
 		}
 
+		// 复查 cgroup memory.high：容器重启或外部重置后自动补回软上限。
+		ensureMemoryHigh()
+
 		_, conns, _, _ := e.Totals()
 		s := runtimeSample{at: time.Now(), gor: runtime.NumGoroutine(), fd: countFDs(), conns: conns}
 

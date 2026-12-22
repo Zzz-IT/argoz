@@ -23,13 +23,15 @@ type MemInfo struct {
 	CgroupCurrentMB int // cgroup v2 memory.current / v1 memory.usage_in_bytes MB；未知 0
 	// CgroupReclaimableMB 是 cgroup 内可回收的 page cache（inactive_file），
 	// 计算可用内存时应从 current 里扣除，否则缓存顶满会被误判成「内存耗尽」。
-	CgroupReclaimableMB int   `json:"cgroup_reclaimable_mb,omitempty"`
-	OOMKills            int64 // memory.events 的 oom_kill 累计（v2）；v1 取 memory.oom_control 的 oom_kill 或 0
-	DiskFreeMB          int64 // statfs(".") 可用空间 MB；未知 0
-	InodesFree          int64 // statfs(".") 可用 inode；未知 0
-	InodesTotal         int64 // statfs(".") 总 inode；未知 0
-	LowMemory           bool  // 由 EffectiveLimitMB() 判定，<=LowMemoryLimitMB
-	Known               bool  // 是否读到任何可信内存数据
+	CgroupReclaimableMB int `json:"cgroup_reclaimable_mb,omitempty"`
+	// CgroupHighMB 是 cgroup v2 memory.high（软上限）当前值；无限制或未知 0。
+	CgroupHighMB int   `json:"cgroup_high_mb,omitempty"`
+	OOMKills     int64 // memory.events 的 oom_kill 累计（v2）；v1 取 memory.oom_control 的 oom_kill 或 0
+	DiskFreeMB   int64 // statfs(".") 可用空间 MB；未知 0
+	InodesFree   int64 // statfs(".") 可用 inode；未知 0
+	InodesTotal  int64 // statfs(".") 总 inode；未知 0
+	LowMemory    bool  // 由 EffectiveLimitMB() 判定，<=LowMemoryLimitMB
+	Known        bool  // 是否读到任何可信内存数据
 }
 
 // EffectiveLimitMB 返回运行时真正的内存上限：cgroup 限制优先，否则宿主总内存。
@@ -61,6 +63,36 @@ func (m MemInfo) EffectiveAvailableMB() int {
 		return remaining
 	}
 	return m.AvailableMB
+}
+
+// ParseCgroupBytes 解析 cgroup 字节数文本（memory.max / memory.high 等）。
+// "max"、非法文本与非正数返回 0。
+func ParseCgroupBytes(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "max") {
+		return 0
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || n >= unlimitedCgroupBytes {
+		return 0
+	}
+	return n
+}
+
+// PlanMemoryHigh 决定是否要设置 cgroup v2 memory.high 以及目标字节数。
+// 目标为 memory.max 的 75%（给内核回收与突发留余量）；high 已经是更低值时不动，
+// 是 max 或高于目标时重写。纯函数，便于单测。
+func PlanMemoryHigh(maxRaw, highRaw string) (write bool, targetBytes int64) {
+	maxBytes := ParseCgroupBytes(maxRaw)
+	if maxBytes <= 0 {
+		return false, 0
+	}
+	target := maxBytes * 3 / 4
+	highBytes := ParseCgroupBytes(highRaw)
+	if highBytes > 0 && highBytes <= target {
+		return false, target
+	}
+	return true, target
 }
 
 // ParseCgroupReclaimableMB 从 memory.stat 读取可回收 page cache（MB）。
@@ -100,6 +132,7 @@ func ReadMemInfo() MemInfo {
 	m := MemInfo{}
 	m.TotalMB, m.AvailableMB = readProcMemInfo()
 	m.CgroupMaxMB, m.CgroupCurrentMB, m.CgroupReclaimableMB, m.OOMKills = readCgroupMemory()
+	m.CgroupHighMB = readCgroupHighMB()
 	m.DiskFreeMB = diskFreeMB(".")
 	m.InodesFree, m.InodesTotal = DiskInodes(".")
 	return m.WithDerived()

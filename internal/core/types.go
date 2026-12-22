@@ -18,6 +18,8 @@ type DaemonInfo struct {
 	// 可一眼看出「配置 normal 却被降级」这类矛盾。
 	MemoryMode string `json:"memory_mode,omitempty"`
 	// MemoryEventAt/MemoryEvent 是最近一次降级或恢复的时间与原因。
+	// MemoryHighMB 是 cgroup v2 memory.high 当前值（MB，0 表示无上限/未知）。
+	MemoryHighMB  int    `json:"memory_high_mb,omitempty"`
 	MemoryEventAt string `json:"memory_event_at,omitempty"`
 	MemoryEvent   string `json:"memory_event,omitempty"`
 }

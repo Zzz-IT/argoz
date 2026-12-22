@@ -28,6 +28,10 @@ const (
 	lowMemExitMinMB      = 48
 	lowMemRecoverSamples = 3
 	memoryRecoveryEvery  = 5 * time.Minute
+
+	// 后台自更新下载前的内存门槛：可用 <24MB 或 memory.current 达 memory.high
+	// 的 90% 时跳过本轮，避免几十 MB 的更新包把容器顶到 OOM。
+	autoUpdateMinAvailMB = 24
 )
 
 var (
@@ -67,6 +71,8 @@ func ConfigureMemory(s Settings) Settings {
 	normalPinned.Store(mode == "normal")
 	oomDegraded.Store(false)
 	lowMemStreak.Store(0)
+
+	ensureMemoryHigh()
 
 	low := s.EffectiveLowMemory(limit)
 	lowMemoryProfile.Store(low)
@@ -357,6 +363,35 @@ func MemoryStatus() (mode, state, eventAt, eventReason string) {
 		}
 	}
 	return mode, state, eventAt, eventReason
+}
+
+// ensureMemoryHigh 在 cgroup v2 上把 memory.high 设为 memory.max 的 75%，
+// 并在每轮自检中复查（容器重启/外部重置后自动补回）。失败只打 debug。
+func ensureMemoryHigh() {
+	target, wrote, err := sys.EnsureMemoryHigh()
+	switch {
+	case err != nil:
+		LogDebug("设置 cgroup memory.high 失败（忽略，不影响启动）: %v", err)
+	case wrote:
+		LogInfo("已设置 cgroup memory.high = %dMB（memory.max 的 75%%），缓存不再把容器顶到 OOM", target>>20)
+	}
+}
+
+// backgroundUpdateBlocked 判断后台自更新是否应因内存吃紧而跳过本轮。
+func backgroundUpdateBlocked() (bool, string) {
+	return updateMemoryBlockReason(currentMemInfo())
+}
+
+// updateMemoryBlockReason 是 backgroundUpdateBlocked 的纯函数部分：
+// memory.current 达到 memory.high 的 90%，或有效可用内存 < 24MB 时跳过。
+func updateMemoryBlockReason(info sys.MemInfo) (bool, string) {
+	if info.CgroupHighMB > 0 && info.CgroupCurrentMB*100 >= info.CgroupHighMB*90 {
+		return true, fmt.Sprintf("memory.current %dMB ≥ memory.high 的 90%%（%dMB）", info.CgroupCurrentMB, info.CgroupHighMB)
+	}
+	if avail := info.EffectiveAvailableMB(); avail > 0 && avail < autoUpdateMinAvailMB {
+		return true, fmt.Sprintf("可用内存 %dMB < %dMB", avail, autoUpdateMinAvailMB)
+	}
+	return false, ""
 }
 
 // LowMemoryState 返回可直接展示的运行期内存状态，供面板区分

@@ -2,6 +2,19 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [1.6.4] - 2026-12-23
+
+### 新增
+
+- **自动设置 cgroup v2 `memory.high` 软上限**：daemon 启动时与每 5 分钟自检时读取 `memory.max`，若为有限值则把 `memory.high` 设为 75%（128MiB 容器 → 96MiB）；已被外部设为更低值时不覆盖，写失败只打 debug。软上限让内核先回收 page cache/节流而不是 OOM kill，实测 `memory.current` 从 132.9MB 降到 80–88MB。
+- **cloudflared 子进程 GOMEMLIMIT**：按 cgroup 有效上限推导（上限/3 向下取整到 8MiB，夹到 24–96MiB；128MiB → 40MiB），只设 `GOMEMLIMIT`、不改 `GOGC`，外部已设置时不覆盖，启动时 debug 打印实际值。
+
+### 变更
+
+- **OOM 后快速拉起**：`oomRetryDelay` 从 3min→6→12→24min 改为 **5s → 15s → 60s → 5min 封顶**（保留 ±20% 抖动与稳定 10 分钟清零），云端节点被内核杀掉后秒级重连。
+- **内存吃紧时暂停后台自更新**：后台本体更新的每一轮在 `memory.current ≥ memory.high 的 90%` 或有效可用内存 <24MB 时跳过并打 debug，避免几十 MB 更新包把容器顶到 OOM；手动 `argoz update` 不受限制。
+- `DaemonInfo` 增加 `memory_high_mb`，面板可看到软上限当前值。
+
 ## [1.6.3] - 2026-12-19
 
 ### 修复
