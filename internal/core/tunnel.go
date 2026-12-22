@@ -594,7 +594,12 @@ func (t *Tunnel) runOnce(ctx context.Context) error {
 	// Go 运行时按堆软上限更积极地 GC：cgroup memory.high 负责节流，GOMEMLIMIT
 	// 让 cloudflared 自己提前回收，两者配合降低突发峰值。
 	if extra := cloudflaredMemoryEnv(); len(extra) > 0 {
-		cmd.Env = append(os.Environ(), extra...)
+		// 保留调用方已设置的 Env（测试/覆写场景），生产下为 nil 时继承 os.Environ。
+		if cmd.Env == nil {
+			cmd.Env = append(os.Environ(), extra...)
+		} else {
+			cmd.Env = append(cmd.Env, extra...)
+		}
 		LogDebug("cloudflared 环境：%s", strings.Join(extra, " "))
 	}
 	cmd.SysProcAttr = ChildDeathAttr()
